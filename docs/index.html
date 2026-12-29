@@ -2,15 +2,15 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>NeuroQR — Offline Neural 2D Code Demo</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>NeuroQR — ECC-Free Neural 2D Code Demo</title>
     <link rel="stylesheet" href="./css/style.css" />
   </head>
   <body>
     <div class="container">
       <header>
         <div>
-          <h1>NeuroQR — Offline Neural 2D Code</h1>
+          <h1>NeuroQR — ECC-Free Neural 2D Code</h1>
           <p class="subtitle">
             Pack a 512×512 photo into a <strong>6.0 KB</strong> ECC-free 2D dot code (VQ-f8 + BinTree-PCA).
             Survives 1%–10%+ bit flips &amp; smudges via neural semantic decoding — 100% in your browser.
@@ -22,6 +22,12 @@
         </div>
       </header>
 
+      <div class="mobile-quick-cta">
+        <button id="btnMobileArLaunch" class="primary full-width" type="button">
+          📷 Open Fullscreen AR Camera Scanner
+        </button>
+      </div>
+
       <div class="status-bar">
         <div id="statusText">Initializing...</div>
         <div id="progressWrap" class="progress-wrap hidden">
@@ -32,7 +38,7 @@
       <nav class="tabs">
         <button class="tab-btn active" data-tab="encode">1. Encode (Photo → NeuroQR)</button>
         <button class="tab-btn" data-tab="lab">2. Noise Lab (BER &amp; Smudge Test)</button>
-        <button class="tab-btn" data-tab="decode">3. Decode &amp; Camera Scan (NeuroQR → Photo)</button>
+        <button class="tab-btn" data-tab="decode">3. Decode &amp; AR Camera Scan</button>
       </nav>
 
       <!-- TAB 1: ENCODE -->
@@ -107,7 +113,7 @@
         </div>
       </section>
 
-      <!-- TAB 3: DECODE / CAMERA SCAN -->
+      <!-- TAB 3: DECODE / AR CAMERA SCAN -->
       <section id="tab-decode" class="tab-panel">
         <div class="controls">
           <label class="file-label">
@@ -115,25 +121,54 @@
             <input id="scanFileInput" type="file" accept="image/*" />
           </label>
           <button id="btnLoadSampleQr" type="button">Test Sample Mochi NeuroQR</button>
-          <button id="btnStartCam" class="primary" type="button">Start Camera</button>
+          <button id="btnStartCam" class="primary" type="button">📷 Start Camera (AR Overlay)</button>
+          <button id="btnToggleFullscreen" type="button" disabled>Fullscreen</button>
           <button id="btnCaptureFrame" type="button" disabled>Capture &amp; Fuse Frame</button>
           <button id="btnResetFusion" type="button" disabled>Reset Frames</button>
           <button id="btnStopCam" type="button" disabled>Stop Camera</button>
         </div>
 
-        <div class="grid-2">
+        <div class="grid-2 decode-grid">
           <div class="card">
-            <h3>Captured NeuroQR (OpenCV.js + 7×7 TPS Mesh Warp)</h3>
-            <video id="cameraVideo" class="hidden" playsinline muted></video>
-            <canvas id="scanCanvas" width="512" height="512"></canvas>
+            <h3>Captured NeuroQR / Live AR Camera View</h3>
+            <div id="cameraStage" class="camera-stage">
+              <video id="cameraVideo" class="stage-layer hidden" playsinline muted></video>
+              <canvas id="scanCanvas" class="stage-layer" width="512" height="512"></canvas>
+              <canvas id="arOverlayCanvas" class="stage-layer ar-overlay hidden" width="512" height="512"></canvas>
+
+              <!-- Centered HUD overlay on top of the camera view (download progress / decode state) -->
+              <div id="cameraHud" class="camera-hud hidden">
+                <div id="cameraHudSpinner" class="hud-spinner"></div>
+                <div id="cameraHudTitle" class="hud-title">Downloading offline AI model...</div>
+                <div id="cameraHudDetail" class="hud-detail">0.0 / 36.9 MB</div>
+                <div id="cameraHudBarWrap" class="hud-progress-wrap hidden">
+                  <div id="cameraHudBarFill" class="hud-progress-fill"></div>
+                </div>
+              </div>
+
+              <!-- Floating HUD bars (shown in fullscreen AR mode & active camera) -->
+              <div id="arTopBar" class="ar-top-bar hidden">
+                <span id="arStatusPill" class="ar-pill">AR Ready</span>
+                <button id="btnArClose" class="ar-icon-btn" type="button" aria-label="Close camera">✕</button>
+              </div>
+
+              <div id="arBottomBar" class="ar-bottom-bar hidden">
+                <button id="btnArToggleOverlay" class="ar-chip-btn hidden" type="button">Overlay: 100%</button>
+                <button id="btnArResumeLive" class="ar-chip-btn hidden" type="button">Live View</button>
+                <button id="btnArShutter" class="ar-shutter-btn" type="button">Scan &amp; Fuse</button>
+                <button id="btnArReset" class="ar-chip-btn" type="button">Reset</button>
+                <button id="btnArSave" class="ar-chip-btn hidden" type="button">Save PNG</button>
+              </div>
+            </div>
           </div>
-          <div class="card">
+
+          <div class="card decode-output-card">
             <h3>Offline Reconstructed Photo (512×512)</h3>
             <canvas id="scanOutCanvas" width="512" height="512"></canvas>
           </div>
         </div>
         <p id="scanMeta" class="meta">
-          Upload a NeuroQR PNG / smartphone photo of a printed code, or use live camera multi-frame soft-bit fusion.
+          Upload a NeuroQR PNG / smartphone photo of a printed code, or tap "Start Camera" to overlay the reconstructed photo directly on top of the 2D code.
         </p>
       </section>
 

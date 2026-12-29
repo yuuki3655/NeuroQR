@@ -839,3 +839,81 @@ export function fuseSoftBits(softFrames) {
   }
   return { bits, softBits: fused };
 }
+
+/**
+ * Expand detected finder-center corners `[TL, TR, BR, BL]` outward to the outer edge
+ * of the 231x231 code grid so an AR overlay covers the full 2D code cleanly.
+ */
+function expandFinderCornersToOuterBorder(cornersPx) {
+  const c0 = SPEC.finderCenterOffset; // 7
+  const span = SPEC.gridSize - 1 - 2 * c0; // 216
+  const ratio = (c0 + 0.5) / span; // ~0.0347
+
+  const [tl, tr, br, bl] = cornersPx;
+  const topVec = [tr[0] - tl[0], tr[1] - tl[1]];
+  const botVec = [br[0] - bl[0], br[1] - bl[1]];
+  const leftVec = [bl[0] - tl[0], bl[1] - tl[1]];
+  const rightVec = [br[0] - tr[0], br[1] - tr[1]];
+
+  return [
+    [tl[0] - topVec[0] * ratio - leftVec[0] * ratio, tl[1] - topVec[1] * ratio - leftVec[1] * ratio],
+    [tr[0] + topVec[0] * ratio - rightVec[0] * ratio, tr[1] + topVec[1] * ratio - rightVec[1] * ratio],
+    [br[0] + botVec[0] * ratio + rightVec[0] * ratio, br[1] + botVec[1] * ratio + rightVec[1] * ratio],
+    [bl[0] - botVec[0] * ratio + leftVec[0] * ratio, bl[1] - botVec[1] * ratio + leftVec[1] * ratio],
+  ];
+}
+
+/**
+ * Perspective-warp the reconstructed 512x512 photo directly onto the detected 2D code quad
+ * on a transparent overlay canvas matching the camera frame dimensions.
+ */
+export async function warpImageOntoCodeOverlay(reconCanvas, overlayCanvas, cornersPx) {
+  const { cv } = await loadOpenCV();
+  const outerQuad = expandFinderCornersToOuterBorder(cornersPx);
+
+  const src = cv.imread(reconCanvas);
+  const dst = new cv.Mat(overlayCanvas.height, overlayCanvas.width, cv.CV_8UC4, new cv.Scalar(0, 0, 0, 0));
+  const srcPts = cv.matFromArray(4, 1, cv.CV_32FC2, [
+    0,
+    0,
+    src.cols,
+    0,
+    src.cols,
+    src.rows,
+    0,
+    src.rows,
+  ]);
+  const dstPts = cv.matFromArray(4, 1, cv.CV_32FC2, outerQuad.flat());
+  const H = cv.getPerspectiveTransform(srcPts, dstPts);
+
+  try {
+    cv.warpPerspective(
+      src,
+      dst,
+      H,
+      new cv.Size(overlayCanvas.width, overlayCanvas.height),
+      cv.INTER_LINEAR,
+      cv.BORDER_CONSTANT,
+      new cv.Scalar(0, 0, 0, 0)
+    );
+    cv.imshow(overlayCanvas, dst);
+
+    // Draw a subtle glowing frame around the overlaid reconstructed image
+    const ctx = overlayCanvas.getContext("2d");
+    ctx.save();
+    ctx.strokeStyle = "rgba(56, 189, 248, 0.9)";
+    ctx.lineWidth = Math.max(3, overlayCanvas.width / 240);
+    ctx.beginPath();
+    ctx.moveTo(outerQuad[0][0], outerQuad[0][1]);
+    for (let i = 1; i < 4; i++) ctx.lineTo(outerQuad[i][0], outerQuad[i][1]);
+    ctx.closePath();
+    ctx.stroke();
+    ctx.restore();
+  } finally {
+    src.delete();
+    dst.delete();
+    srcPts.delete();
+    dstPts.delete();
+    H.delete();
+  }
+}
