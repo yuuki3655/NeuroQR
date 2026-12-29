@@ -355,10 +355,12 @@ input[type="file"] {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+  min-width: 210px;
+  max-width: 82%;
   padding: 14px 18px;
   border-radius: 16px;
-  background: rgba(8, 13, 26, 0.82);
+  background: rgba(8, 13, 26, 0.86);
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
   border: 1.5px solid rgba(56, 189, 248, 0.65);
@@ -368,8 +370,8 @@ input[type="file"] {
 }
 
 .code-spinner-ring {
-  width: 38px;
-  height: 38px;
+  width: 34px;
+  height: 34px;
   border: 4px solid rgba(56, 189, 248, 0.25);
   border-top-color: var(--accent);
   border-right-color: var(--accent-2);
@@ -382,6 +384,28 @@ input[type="file"] {
   font-weight: 700;
   color: #f8fafc;
   white-space: nowrap;
+}
+
+.code-spinner-detail {
+  font-size: 0.76rem;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.code-spinner-bar-wrap {
+  width: 100%;
+  height: 6px;
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 999px;
+  overflow: hidden;
+  margin-top: 2px;
+}
+
+.code-spinner-bar-fill {
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, var(--accent), var(--accent-2));
+  transition: width 0.14s linear;
 }
 
 /* Floating AR top & bottom controls */

@@ -898,7 +898,14 @@ async function runVqDecode(tokensInt32, reqId) {
   return { rgba, vqMs };
 }
 
-function runOpenCvExtract(cv, rgbaData, width, height, tables, { cellPx = 8, presetCorners = null } = {}) {
+function runOpenCvExtract(
+  cv,
+  rgbaData,
+  width,
+  height,
+  tables,
+  { cellPx = 8, presetCorners = null, onStep = null } = {}
+) {
   const t0 = performance.now();
   const rgba = new cv.Mat(height, width, cv.CV_8UC4);
   rgba.data.set(rgbaData);
@@ -917,6 +924,7 @@ function runOpenCvExtract(cv, rgbaData, width, height, tables, { cellPx = 8, pre
         throw new Error(`Expected 4 corner finders, detected ${candidates.length}`);
       }
     }
+    onStep?.("corners_locked", { cornersPx, pct: 0.1 });
 
     const padCells = 18;
     const canvasCells = SPEC.gridSize + 2 * padCells;
@@ -969,6 +977,7 @@ function runOpenCvExtract(cv, rgbaData, width, height, tables, { cellPx = 8, pre
     if (p1.pts.length < 4) {
       rectified = warped.roi(new cv.Rect(padPx, padPx, outSize, outSize)).clone();
     } else {
+      onStep?.("mesh_pass1", { cornersPx, pct: 0.18 });
       const pad2Cells = 5;
       const pad2Px = pad2Cells * cellPx;
       const { mapX: mapX1, mapY: mapY1 } = buildTpsRemapMats(cv, p1.pts, p1.dxy, outSize, padPx, pad2Px);
@@ -1015,6 +1024,7 @@ function runOpenCvExtract(cv, rgbaData, width, height, tables, { cellPx = 8, pre
       }
     }
 
+    onStep?.("sampling_bits", { cornersPx, pct: 0.24 });
     const cellScores = sampleSoftBitsFromRectified(cv, rectified, cellPx);
     const dataIndices = getDataIndices();
     const cap = SPEC.capacityBits;
@@ -1098,10 +1108,13 @@ self.onmessage = async (ev) => {
       const tables = await ensureSpecTables();
       const cv = await ensureOpenCV();
 
-      self.postMessage({ type: "stage", reqId, stage: "aligning" });
+      self.postMessage({ type: "stage", reqId, stage: "aligning", pct: 0.06 });
       const extracted = runOpenCvExtract(cv, new Uint8ClampedArray(rgbaBuffer), width, height, tables, {
         cellPx: 8,
         presetCorners,
+        onStep: (substage, info) => {
+          self.postMessage({ type: "stage", reqId, stage: substage, ...info });
+        },
       });
 
       if (accumulate) {

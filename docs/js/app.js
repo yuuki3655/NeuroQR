@@ -18,6 +18,23 @@ import {
 } from "./spec_v1.js";
 
 const OVERLAY_OPACITY_STEPS = [1.0, 0.72, 0.0];
+const STORAGE_VQ_MS_KEY = "neuroqr_est_vq_ms";
+
+function getEstimatedVqMs() {
+  try {
+    const saved = Number(localStorage.getItem(STORAGE_VQ_MS_KEY));
+    if (Number.isFinite(saved) && saved >= 1500 && saved <= 120000) return saved;
+  } catch {}
+  return isMobileViewport() ? 18000 : 15000;
+}
+
+function saveMeasuredVqMs(ms) {
+  try {
+    if (Number.isFinite(ms) && ms >= 1000 && ms <= 120000) {
+      localStorage.setItem(STORAGE_VQ_MS_KEY, String(Math.round(ms)));
+    }
+  } catch {}
+}
 
 // ============================================================
 // Background Web Worker RPC Client
@@ -87,6 +104,7 @@ const state = {
   overlayStepIdx: 0,
   hasArResult: false,
   detectCanvas: document.createElement("canvas"),
+  vqProgressTimer: null,
 };
 
 state.refCanvas.width = 512;
@@ -130,17 +148,31 @@ function setCameraHud(visible, { title = "", detail = "", progress = null, spinn
   }
 }
 
+function stopVqProgressTimer() {
+  if (state.vqProgressTimer) {
+    clearInterval(state.vqProgressTimer);
+    state.vqProgressTimer = null;
+  }
+}
+
 /**
- * Position and display the 60fps processing spinner directly at the center of the detected 2D code,
- * accounting for `object-fit: cover` (fullscreen) or `object-fit: contain` (inline).
+ * Position and display the 60fps processing spinner + progress bar directly at the center
+ * of the detected 2D code, accounting for `object-fit: cover` (fullscreen) or `contain`.
  */
-function setCodeSpinner(visible, { label = "復元中...", cornersPx = null, frameW = 0, frameH = 0 } = {}) {
+function setCodeSpinner(
+  visible,
+  { label = "復元中...", detail = "", progress = 0, cornersPx = null, frameW = 0, frameH = 0 } = {}
+) {
   const el = $("codeSpinner");
   if (!visible) {
+    stopVqProgressTimer();
     el.classList.add("hidden");
     return;
   }
   $("codeSpinnerLabel").textContent = label;
+  const pct = Math.max(0, Math.min(100, Math.round(progress * 100)));
+  $("codeSpinnerDetail").textContent = detail || `${pct}%`;
+  $("codeSpinnerBarFill").style.width = `${pct}%`;
 
   let leftPx = null;
   let topPx = null;
@@ -155,14 +187,41 @@ function setCodeSpinner(visible, { label = "復元中...", cornersPx = null, fra
       const scale = isCover ? Math.max(cw / frameW, ch / frameH) : Math.min(cw / frameW, ch / frameH);
       const offX = (cw - frameW * scale) / 2;
       const offY = (ch - frameH * scale) / 2;
-      leftPx = Math.max(60, Math.min(cw - 60, offX + cx * scale));
-      topPx = Math.max(80, Math.min(ch - 100, offY + cy * scale));
+      leftPx = Math.max(115, Math.min(cw - 115, offX + cx * scale));
+      topPx = Math.max(90, Math.min(ch - 120, offY + cy * scale));
     }
   }
 
   el.style.left = leftPx !== null ? `${leftPx.toFixed(1)}px` : "50%";
   el.style.top = topPx !== null ? `${topPx.toFixed(1)}px` : "50%";
   el.classList.remove("hidden");
+}
+
+function startVqEstimatedProgress({ label, cornersPx, frameW, frameH }) {
+  stopVqProgressTimer();
+  const estMs = getEstimatedVqMs();
+  const t0 = performance.now();
+  const startFrac = 0.28;
+  const maxFrac = 0.95;
+
+  const tick = () => {
+    const elapsed = performance.now() - t0;
+    const ratio = elapsed / estMs;
+    // Linear up to ~85% of estimate, then smooth asymptotic ease toward 95% if slower than expected
+    const curved = ratio <= 0.85 ? ratio : 0.85 + 0.15 * (1 - Math.exp(-(ratio - 0.85) * 2.5));
+    const frac = startFrac + (maxFrac - startFrac) * Math.min(1, curved);
+    const pct = Math.round(frac * 100);
+    setCodeSpinner(true, {
+      label,
+      detail: `${pct}% • ${(elapsed / 1000).toFixed(1)}s / 約${(estMs / 1000).toFixed(0)}s`,
+      progress: frac,
+      cornersPx,
+      frameW,
+      frameH,
+    });
+  };
+  tick();
+  state.vqProgressTimer = setInterval(tick, 120);
 }
 
 function modelProgressCb(label, { showInCameraHud = false } = {}) {
@@ -590,9 +649,11 @@ async function decodeCanvasInWorker(capCanvas, { accumulate = true, presetCorner
   state.decodingActive = true;
   updateArButtons();
 
-  // Immediately show 60fps spinner right on top of the detected 2D code!
+  // Immediately show 60fps spinner + progress bar right on top of the detected 2D code!
   setCodeSpinner(true, {
     label: "49点アライメント補正中...",
+    detail: "5% • コード検出中",
+    progress: 0.05,
     cornersPx: presetCorners,
     frameW: w,
     frameH: h,
@@ -610,10 +671,41 @@ async function decodeCanvasInWorker(capCanvas, { accumulate = true, presetCorner
         transfer: [buf],
         onProgress: modelProgressCb("VQ-f8 Decoder", { showInCameraHud: true }),
         onStage: (st) => {
+          const activeCorners = st.cornersPx || presetCorners;
           if (st.stage === "aligning") {
             setCodeSpinner(true, {
-              label: "歪み補正 & ビット読取中...",
-              cornersPx: presetCorners,
+              label: "歪み補正中...",
+              detail: "6% • 座標変換",
+              progress: 0.06,
+              cornersPx: activeCorners,
+              frameW: w,
+              frameH: h,
+            });
+          } else if (st.stage === "corners_locked") {
+            drawQuadOutline(capCanvas, st.cornersPx);
+            setCodeSpinner(true, {
+              label: "49点メッシュ補正中 (1/2)...",
+              detail: "10% • 4隅ロック完了",
+              progress: 0.1,
+              cornersPx: activeCorners,
+              frameW: w,
+              frameH: h,
+            });
+          } else if (st.stage === "mesh_pass1") {
+            setCodeSpinner(true, {
+              label: "49点メッシュ補正中 (2/2)...",
+              detail: "18% • サブピクセル補正",
+              progress: 0.18,
+              cornersPx: activeCorners,
+              frameW: w,
+              frameH: h,
+            });
+          } else if (st.stage === "sampling_bits") {
+            setCodeSpinner(true, {
+              label: "ビット抽出中...",
+              detail: "24% • ソフトビット算出",
+              progress: 0.24,
+              cornersPx: activeCorners,
               frameW: w,
               frameH: h,
             });
@@ -621,14 +713,16 @@ async function decodeCanvasInWorker(capCanvas, { accumulate = true, presetCorner
             setCameraHud(false);
             setCodeSpinner(true, {
               label: "AIモデルを初期化中...",
-              cornersPx: presetCorners,
+              detail: "26% • セッション準備中",
+              progress: 0.26,
+              cornersPx: activeCorners,
               frameW: w,
               frameH: h,
             });
           } else if (st.stage === "decoding") {
             drawQuadOutline(capCanvas, st.cornersPx);
             setCameraHud(false);
-            setCodeSpinner(true, {
+            startVqEstimatedProgress({
               label: `AI復元中... (${st.anchorsFound}/49点 • ${st.fusedCount}F)`,
               cornersPx: st.cornersPx,
               frameW: w,
@@ -640,6 +734,9 @@ async function decodeCanvasInWorker(capCanvas, { accumulate = true, presetCorner
         },
       }
     );
+
+    saveMeasuredVqMs(res.vqMs);
+    stopVqProgressTimer();
 
     paintRgbaOnCanvas(res.reconBuffer, 512, 512, $("scanOutCanvas"));
     paintRgbaOnCanvas(res.overlayBuffer, res.width, res.height, overlayCanvas);
