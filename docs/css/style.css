@@ -207,12 +207,6 @@ input[type="file"] {
   gap: 16px;
 }
 
-.grid-3 {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-  gap: 16px;
-}
-
 .card {
   background: var(--surface-2);
   border: 1px solid var(--border);
@@ -492,12 +486,6 @@ input[type="file"] {
   font-size: 0.82rem;
 }
 
-#labQrCanvas {
-  cursor: crosshair;
-  touch-action: none;
-  image-rendering: pixelated;
-}
-
 #encodeQrCanvas {
   image-rendering: pixelated;
 }
@@ -505,27 +493,6 @@ input[type="file"] {
 .meta {
   margin-top: 12px;
   font-size: 0.86rem;
-  color: var(--muted);
-}
-
-.slider-group {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 0.86rem;
-  background: var(--surface-2);
-  padding: 6px 12px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-}
-
-.note-box {
-  margin-top: 16px;
-  padding: 12px 14px;
-  border-radius: 8px;
-  background: rgba(56, 189, 248, 0.08);
-  border: 1px solid rgba(56, 189, 248, 0.25);
-  font-size: 0.85rem;
   color: var(--muted);
 }
 

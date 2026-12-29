@@ -1182,16 +1182,6 @@ self.onmessage = async (ev) => {
       return;
     }
 
-    if (type === "decode_tokens") {
-      const tokens = new Int32Array(msg.tokensBuffer);
-      const { rgba, vqMs } = await runVqDecode(tokens, reqId);
-      self.postMessage(
-        { type: "result", reqId, reconBuffer: rgba.buffer, vqMs },
-        [rgba.buffer]
-      );
-      return;
-    }
-
     if (type === "encode_image") {
       const sess = await ensureEncoder(reqId);
       const ort = ensureOrt();

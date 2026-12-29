@@ -1,17 +1,11 @@
 /**
  * NeuroQR Static Web Demo UI Controller (Web Worker backed — zero main-thread freezes!)
- *  Tab 1: Encode (Photo -> VQ-f8 -> NeuroQR v1 PNG)
- *  Tab 2: Noise Lab (Interactive BER slider + Smudge/Glare brush + Live VQ-f8 Decode)
- *  Tab 3: Decode & Fullscreen Auto-Scan AR Camera (QR-style auto recognition + on-code 60fps spinner + AR overlay)
+ *  Tab 1: Encode (Auto-encode uploaded Photo -> VQ-f8 -> NeuroQR v1 PNG)
+ *  Tab 2: Decode & Fullscreen Auto-Scan AR Camera (QR-style auto recognition + on-code 60fps spinner + AR overlay)
  */
 
 import {
-  SPEC,
-  bitsToTokens,
-  computeBer,
-  computePsnrRgba,
   encodeBitsToGrid,
-  extractBitsFromGrid,
   loadSpecTables,
   renderGridToCanvas,
   tokensToBits,
@@ -101,12 +95,6 @@ const state = {
   refCanvas: document.createElement("canvas"),
   cleanTokens: null,
   cleanBits: null,
-  // Noise Lab state
-  labCleanGrid: null,
-  labNoisyGrid: null,
-  labBrushMode: "glare",
-  labDrawing: false,
-  labBer: 0.03,
   // Camera & Auto-Scan AR state
   stream: null,
   isFullscreenAr: false,
@@ -321,7 +309,7 @@ function initTabs() {
 // ============================================================
 // Tab 1: Encode (Photo -> NeuroQR v1 PNG, in Web Worker)
 // ============================================================
-function syncReferenceAndLab(tokens) {
+function syncEncodedTokens(tokens) {
   state.cleanTokens = new Int32Array(tokens);
   state.cleanBits = tokensToBits(state.cleanTokens);
 
@@ -330,12 +318,6 @@ function syncReferenceAndLab(tokens) {
     useWhitening: true,
   });
   renderGridToCanvas(grid, $("encodeQrCanvas"), 4);
-
-  const labRef = $("labRefCanvas");
-  labRef.width = 512;
-  labRef.height = 512;
-  labRef.getContext("2d").drawImage(state.refCanvas, 0, 0);
-  rebuildLabGrid();
 }
 
 function stopEncProgressTimer() {
@@ -459,7 +441,7 @@ async function runEncode() {
     setEncodeHud(false);
 
     const tokens = new Int32Array(res.tokensBuffer);
-    syncReferenceAndLab(tokens);
+    syncEncodedTokens(tokens);
     $("encodeMeta").textContent =
       `Encoded in ${(res.encMs / 1000).toFixed(2)}s • 64×64×12 = 49,152 bits (6.00 KB) • 231×231 grid (7×7 anchors)`;
     $("btnDownloadQr").disabled = false;
@@ -491,114 +473,7 @@ function downloadNeuroQrPng() {
 }
 
 // ============================================================
-// Tab 2: Interactive Noise Lab (in Web Worker)
-// ============================================================
-function rebuildLabGrid() {
-  if (!state.cleanBits || !state.tables) return;
-  const useInterleave = $("labInterleave").checked;
-  state.labCleanGrid = encodeBitsToGrid(state.cleanBits, state.tables, {
-    useInterleave,
-    useWhitening: true,
-  });
-  applyBerToLabGrid();
-}
-
-function applyBerToLabGrid() {
-  if (!state.labCleanGrid) return;
-  const ber = state.labBer;
-  const grid = new Uint8Array(state.labCleanGrid);
-  if (ber > 0) {
-    for (let i = 0; i < grid.length; i++) {
-      if (Math.random() < ber) grid[i] ^= 1;
-    }
-  }
-  state.labNoisyGrid = grid;
-  renderGridToCanvas(grid, $("labQrCanvas"), 2);
-  updateLabStatsPreview();
-}
-
-function paintSmudgeOnLab(evt) {
-  if (!state.labNoisyGrid) return;
-  const canvas = $("labQrCanvas");
-  const rect = canvas.getBoundingClientRect();
-  const scaleX = canvas.width / rect.width;
-  const scaleY = canvas.height / rect.height;
-  const px = (evt.clientX - rect.left) * scaleX;
-  const py = (evt.clientY - rect.top) * scaleY;
-
-  const cellPx = 2;
-  const gx = Math.floor(px / cellPx) - SPEC.quietZone;
-  const gy = Math.floor(py / cellPx) - SPEC.quietZone;
-  const radius = Number($("labBrushRadius").value);
-  const val = state.labBrushMode === "glare" ? 0 : 1;
-  const s = SPEC.gridSize;
-
-  for (let dy = -radius; dy <= radius; dy++) {
-    for (let dx = -radius; dx <= radius; dx++) {
-      if (dx * dx + dy * dy > radius * radius) continue;
-      const x = gx + dx;
-      const y = gy + dy;
-      if (x >= 0 && x < s && y >= 0 && y < s) state.labNoisyGrid[y * s + x] = val;
-    }
-  }
-  renderGridToCanvas(state.labNoisyGrid, canvas, 2);
-  updateLabStatsPreview();
-}
-
-function updateLabStatsPreview() {
-  if (!state.labNoisyGrid || !state.cleanBits) return;
-  const useInterleave = $("labInterleave").checked;
-  const rxBits = extractBitsFromGrid(state.labNoisyGrid, state.tables, {
-    useInterleave,
-    useWhitening: true,
-  });
-  const ber = computeBer(state.cleanBits, rxBits);
-  const flipped = Math.round(ber * state.cleanBits.length);
-  $("labStats").textContent =
-    `Effective BER: ${(ber * 100).toFixed(2)}% (${flipped.toLocaleString()} / 49,152 bits flipped) — Zero ECC`;
-}
-
-async function runLabDecode() {
-  const btn = $("btnLabDecode");
-  btn.disabled = true;
-  try {
-    setStatus("Loading VQ-f8 INT8 Decoder (36.9 MB, runs in background worker)...", 0);
-    const useInterleave = $("labInterleave").checked;
-    const rxBits = extractBitsFromGrid(state.labNoisyGrid, state.tables, {
-      useInterleave,
-      useWhitening: true,
-    });
-    const ber = computeBer(state.cleanBits, rxBits);
-    const rxTokens = bitsToTokens(rxBits);
-    const tokBuf = rxTokens.buffer;
-
-    const res = await workerClient.call(
-      "decode_tokens",
-      { tokensBuffer: tokBuf },
-      {
-        transfer: [tokBuf],
-        onProgress: modelProgressCb("VQ-f8 Decoder"),
-        onStage: (s) => {
-          if (s.stage === "init_decoder") setStatus("Initializing VQ-f8 Decoder...", 1);
-        },
-      }
-    );
-    const imgData = paintRgbaOnCanvas(res.reconBuffer, 512, 512, $("labOutCanvas"));
-    const refData = state.refCanvas.getContext("2d").getImageData(0, 0, 512, 512).data;
-    const psnr = computePsnrRgba(refData, imgData.data);
-    $("labStats").textContent =
-      `BER: ${(ber * 100).toFixed(2)}% • PSNR: ${psnr.toFixed(2)} dB • Decoded in ${(res.vqMs / 1000).toFixed(2)}s (0% ECC)`;
-    setStatus(`Noise Lab decoded in ${(res.vqMs / 1000).toFixed(2)}s (BER ${(ber * 100).toFixed(2)}%).`);
-  } catch (err) {
-    console.error(err);
-    setStatus(`Decode error: ${err.message}`);
-  } finally {
-    btn.disabled = false;
-  }
-}
-
-// ============================================================
-// Tab 3: Auto-Scan AR Camera & Uploaded Image Decode (in Web Worker)
+// Tab 2: Auto-Scan AR Camera & Uploaded Image Decode (in Web Worker)
 // ============================================================
 function setFullscreenAr(enabled) {
   state.isFullscreenAr = enabled;
@@ -1068,7 +943,7 @@ async function init() {
   const sampleTokens = new Int32Array(tokBuf);
   drawCenterCrop512(mochiImg, state.refCanvas);
   drawCenterCrop512(mochiImg, $("encodeInputCanvas"));
-  syncReferenceAndLab(sampleTokens);
+  syncEncodedTokens(sampleTokens);
   $("btnDownloadQr").disabled = false;
 
   // Mobile quick-launch CTA
@@ -1090,7 +965,7 @@ async function init() {
     $("btnEncode").disabled = false;
     drawCenterCrop512(mochiImg, state.refCanvas);
     drawCenterCrop512(mochiImg, $("encodeInputCanvas"));
-    syncReferenceAndLab(sampleTokens);
+    syncEncodedTokens(sampleTokens);
     $("btnDownloadQr").disabled = false;
     $("encodeMeta").textContent = "Loaded pre-encoded sample photo (Mochi • 6.00 KB).";
     setStatus("Loaded sample photo (Mochi).");
@@ -1098,45 +973,7 @@ async function init() {
   $("btnEncode").addEventListener("click", runEncode);
   $("btnDownloadQr").addEventListener("click", downloadNeuroQrPng);
 
-  // Tab 2: Noise Lab
-  $("labBerSlider").addEventListener("input", (e) => {
-    state.labBer = Number(e.target.value) / 100;
-    $("labBerVal").textContent = `${Number(e.target.value).toFixed(1)}%`;
-    applyBerToLabGrid();
-  });
-  $("labInterleave").addEventListener("change", rebuildLabGrid);
-  $("btnBrushGlare").addEventListener("click", () => {
-    state.labBrushMode = "glare";
-    $("btnBrushGlare").classList.add("active");
-    $("btnBrushInk").classList.remove("active");
-  });
-  $("btnBrushInk").addEventListener("click", () => {
-    state.labBrushMode = "ink";
-    $("btnBrushInk").classList.add("active");
-    $("btnBrushGlare").classList.remove("active");
-  });
-  $("btnLabReset").addEventListener("click", () => {
-    $("labBerSlider").value = "0";
-    $("labBerVal").textContent = "0.0%";
-    state.labBer = 0;
-    rebuildLabGrid();
-  });
-  $("btnLabDecode").addEventListener("click", runLabDecode);
-
-  const labCanvas = $("labQrCanvas");
-  labCanvas.addEventListener("pointerdown", (e) => {
-    state.labDrawing = true;
-    labCanvas.setPointerCapture(e.pointerId);
-    paintSmudgeOnLab(e);
-  });
-  labCanvas.addEventListener("pointermove", (e) => {
-    if (state.labDrawing) paintSmudgeOnLab(e);
-  });
-  labCanvas.addEventListener("pointerup", () => {
-    state.labDrawing = false;
-  });
-
-  // Tab 3: Decode / Auto-Scan AR Camera
+  // Tab 2: Decode / Auto-Scan AR Camera
   $("scanFileInput").addEventListener("change", async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -1189,7 +1026,7 @@ async function init() {
     updateArButtons();
   });
 
-  setStatus("Ready! Try Encode, Noise Lab, or Auto-Scan AR Camera.");
+  setStatus("Ready! Upload a photo to Encode, or open Decode & AR Camera Scan.");
 }
 
 init().catch((err) => {

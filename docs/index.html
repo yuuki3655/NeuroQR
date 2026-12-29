@@ -37,8 +37,7 @@
 
       <nav class="tabs">
         <button class="tab-btn active" data-tab="encode">1. Encode (Photo → NeuroQR)</button>
-        <button class="tab-btn" data-tab="lab">2. Noise Lab (BER &amp; Smudge Test)</button>
-        <button class="tab-btn" data-tab="decode">3. Decode &amp; AR Camera Scan</button>
+        <button class="tab-btn" data-tab="decode">2. Decode &amp; AR Camera Scan (NeuroQR → Photo)</button>
       </nav>
 
       <!-- TAB 1: ENCODE -->
@@ -78,52 +77,7 @@
         </p>
       </section>
 
-      <!-- TAB 2: NOISE LAB -->
-      <section id="tab-lab" class="tab-panel">
-        <div class="controls">
-          <div class="slider-group">
-            <label for="labBerSlider">Bit Error Rate (BER):</label>
-            <input id="labBerSlider" type="range" min="0" max="25" step="0.5" value="3" />
-            <strong id="labBerVal">3.0%</strong>
-          </div>
-          <div class="slider-group">
-            <label for="labBrushRadius">Brush:</label>
-            <input id="labBrushRadius" type="range" min="4" max="30" step="2" value="14" />
-          </div>
-          <button id="btnBrushGlare" class="active" type="button">Glare (White)</button>
-          <button id="btnBrushInk" type="button">Smudge (Black)</button>
-          <label class="slider-group">
-            <input id="labInterleave" type="checkbox" checked />
-            Bit Interleaving
-          </label>
-          <button id="btnLabReset" type="button">Reset Clean</button>
-          <button id="btnLabDecode" class="primary" type="button">Decode with VQ-f8</button>
-        </div>
-
-        <div class="grid-3">
-          <div class="card">
-            <h3>Original 512×512</h3>
-            <canvas id="labRefCanvas" width="512" height="512"></canvas>
-          </div>
-          <div class="card">
-            <h3>Corrupted NeuroQR (Paint glare/smudges!)</h3>
-            <canvas id="labQrCanvas" width="494" height="494"></canvas>
-          </div>
-          <div class="card">
-            <h3>Neural Reconstruction (Zero ECC)</h3>
-            <canvas id="labOutCanvas" width="512" height="512"></canvas>
-          </div>
-        </div>
-        <p id="labStats" class="meta">Adjust BER or paint directly onto the 2D code, then click "Decode with VQ-f8".</p>
-        <div class="note-box">
-          <strong>Why this matters:</strong> A capacity-matched 6.0 KB JPEG collapses into unrecognizable strips at just
-          <strong>0.01% BER (~5 flipped bits)</strong> without heavy Reed-Solomon ECC. NeuroQR orders its 4,096-entry
-          codebook via recursive PCA binary-tree partitioning (<strong>BinTree-PCA</strong>) so flipped bits land on
-          semantically similar patches, degrading smoothly even past 10%–20% BER.
-        </div>
-      </section>
-
-      <!-- TAB 3: DECODE / AR CAMERA SCAN -->
+      <!-- TAB 2: DECODE / AR CAMERA SCAN -->
       <section id="tab-decode" class="tab-panel">
         <div class="controls">
           <label class="file-label">

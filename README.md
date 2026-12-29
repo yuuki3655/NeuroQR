@@ -14,7 +14,7 @@ Instead of storing fragile entropy-coded formats like JPEG (which collapse after
 
 * **Live Browser Demo (Zero Backend / Offline-Ready):** [https://yuuki3655.github.io/NeuroQR/](https://yuuki3655.github.io/NeuroQR/)
   * Runs 100% client-side with **ONNX Runtime Web (INT8 WASM)** + **OpenCV.js** + Service Worker offline cache.
-  * Includes **Photo → NeuroQR Encoder**, **Interactive Noise/Smudge Lab**, and **Image / Live Camera Multi-Frame Scanner**.
+  * Includes **Photo → NeuroQR Auto-Encoder** and **Image / Live AR Camera Multi-Frame Scanner**.
 
 ### Key PoC Highlights
 
@@ -73,7 +73,7 @@ NeuroQR/
 ├── project_overview_poc_prd.md  # PoC PRD
 ├── pyproject.toml               # Python依存関係・ビルド定義 (uv)
 ├── .githooks/pre-commit         # 機密キー・ローカルパス・画像EXIF/GPS 混入防止フック
-├── docs/                        # GitHub Pages 用 Static Web デモ（Encode / Noise Lab / Camera Scan）
+├── docs/                        # GitHub Pages 用 Static Web デモ（Encode / AR Camera Scan）
 ├── src/neuroqr/
 │   ├── coding/                  # トークン⇄ビット変換・グレイコード・BinTree-PCA・インターリーブ
 │   ├── noise/                   # ビット反転(BSC)・2Dバーストノイズシミュレータ
