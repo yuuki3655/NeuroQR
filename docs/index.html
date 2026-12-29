@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>NeuroQR — Offline Neural 2D Code Demo</title>
+    <link rel="stylesheet" href="./css/style.css" />
+  </head>
+  <body>
+    <div class="container">
+      <header>
+        <div>
+          <h1>NeuroQR — Offline Neural 2D Code</h1>
+          <p class="subtitle">
+            Pack a 512×512 photo into a <strong>6.0 KB</strong> ECC-free 2D dot code (VQ-f8 + BinTree-PCA).
+            Survives 1%–10%+ bit flips &amp; smudges via neural semantic decoding — 100% in your browser.
+          </p>
+        </div>
+        <div class="badges">
+          <span class="badge">Zero Backend • WASM</span>
+          <span id="netBadge" class="badge">Online</span>
+        </div>
+      </header>
+
+      <div class="status-bar">
+        <div id="statusText">Initializing...</div>
+        <div id="progressWrap" class="progress-wrap hidden">
+          <div id="progressFill" class="progress-fill"></div>
+        </div>
+      </div>
+
+      <nav class="tabs">
+        <button class="tab-btn active" data-tab="encode">1. Encode (Photo → NeuroQR)</button>
+        <button class="tab-btn" data-tab="lab">2. Noise Lab (BER &amp; Smudge Test)</button>
+        <button class="tab-btn" data-tab="decode">3. Decode &amp; Camera Scan (NeuroQR → Photo)</button>
+      </nav>
+
+      <!-- TAB 1: ENCODE -->
+      <section id="tab-encode" class="tab-panel active">
+        <div class="controls">
+          <label class="file-label">
+            Upload Photo
+            <input id="encodeFileInput" type="file" accept="image/*" />
+          </label>
+          <button id="btnLoadSample" type="button">Load Sample (Mochi)</button>
+          <button id="btnEncode" class="primary" type="button">Encode to NeuroQR (6.0 KB)</button>
+          <button id="btnDownloadQr" type="button" disabled>Download Printable PNG</button>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h3>Input Image (512×512 Center Crop)</h3>
+            <canvas id="encodeInputCanvas" width="512" height="512"></canvas>
+          </div>
+          <div class="card">
+            <h3>NeuroQR v1 Code (231×231 Cells • 7×7 Alignment Mesh)</h3>
+            <canvas id="encodeQrCanvas" width="988" height="988"></canvas>
+          </div>
+        </div>
+        <p id="encodeMeta" class="meta">
+          Sample photo (Mochi) is pre-encoded. Upload your own photo and click "Encode to NeuroQR" to run VQ-f8 INT8 locally.
+        </p>
+      </section>
+
+      <!-- TAB 2: NOISE LAB -->
+      <section id="tab-lab" class="tab-panel">
+        <div class="controls">
+          <div class="slider-group">
+            <label for="labBerSlider">Bit Error Rate (BER):</label>
+            <input id="labBerSlider" type="range" min="0" max="25" step="0.5" value="3" />
+            <strong id="labBerVal">3.0%</strong>
+          </div>
+          <div class="slider-group">
+            <label for="labBrushRadius">Brush:</label>
+            <input id="labBrushRadius" type="range" min="4" max="30" step="2" value="14" />
+          </div>
+          <button id="btnBrushGlare" class="active" type="button">Glare (White)</button>
+          <button id="btnBrushInk" type="button">Smudge (Black)</button>
+          <label class="slider-group">
+            <input id="labInterleave" type="checkbox" checked />
+            Bit Interleaving
+          </label>
+          <button id="btnLabReset" type="button">Reset Clean</button>
+          <button id="btnLabDecode" class="primary" type="button">Decode with VQ-f8</button>
+        </div>
+
+        <div class="grid-3">
+          <div class="card">
+            <h3>Original 512×512</h3>
+            <canvas id="labRefCanvas" width="512" height="512"></canvas>
+          </div>
+          <div class="card">
+            <h3>Corrupted NeuroQR (Paint glare/smudges!)</h3>
+            <canvas id="labQrCanvas" width="494" height="494"></canvas>
+          </div>
+          <div class="card">
+            <h3>Neural Reconstruction (Zero ECC)</h3>
+            <canvas id="labOutCanvas" width="512" height="512"></canvas>
+          </div>
+        </div>
+        <p id="labStats" class="meta">Adjust BER or paint directly onto the 2D code, then click "Decode with VQ-f8".</p>
+        <div class="note-box">
+          <strong>Why this matters:</strong> A capacity-matched 6.0 KB JPEG collapses into unrecognizable strips at just
+          <strong>0.01% BER (~5 flipped bits)</strong> without heavy Reed-Solomon ECC. NeuroQR orders its 4,096-entry
+          codebook via recursive PCA binary-tree partitioning (<strong>BinTree-PCA</strong>) so flipped bits land on
+          semantically similar patches, degrading smoothly even past 10%–20% BER.
+        </div>
+      </section>
+
+      <!-- TAB 3: DECODE / CAMERA SCAN -->
+      <section id="tab-decode" class="tab-panel">
+        <div class="controls">
+          <label class="file-label">
+            Upload NeuroQR Photo / PNG
+            <input id="scanFileInput" type="file" accept="image/*" />
+          </label>
+          <button id="btnLoadSampleQr" type="button">Test Sample Mochi NeuroQR</button>
+          <button id="btnStartCam" class="primary" type="button">Start Camera</button>
+          <button id="btnCaptureFrame" type="button" disabled>Capture &amp; Fuse Frame</button>
+          <button id="btnResetFusion" type="button" disabled>Reset Frames</button>
+          <button id="btnStopCam" type="button" disabled>Stop Camera</button>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h3>Captured NeuroQR (OpenCV.js + 7×7 TPS Mesh Warp)</h3>
+            <video id="cameraVideo" class="hidden" playsinline muted></video>
+            <canvas id="scanCanvas" width="512" height="512"></canvas>
+          </div>
+          <div class="card">
+            <h3>Offline Reconstructed Photo (512×512)</h3>
+            <canvas id="scanOutCanvas" width="512" height="512"></canvas>
+          </div>
+        </div>
+        <p id="scanMeta" class="meta">
+          Upload a NeuroQR PNG / smartphone photo of a printed code, or use live camera multi-frame soft-bit fusion.
+        </p>
+      </section>
+
+      <footer>
+        <a href="https://github.com/yuuki3655/NeuroQR" target="_blank" rel="noopener">GitHub: yuuki3655/NeuroQR</a>
+        • Runs 100% client-side with ONNX Runtime Web &amp; OpenCV.js • Offline-ready after first model load
+      </footer>
+    </div>
+
+    <script type="module" src="./js/app.js"></script>
+  </body>
+</html>

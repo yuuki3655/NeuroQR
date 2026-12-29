@@ -26,6 +26,8 @@ data/cache/
 *.onnx
 *.tflite
 *.bin
+!docs/models/*.onnx
+!docs/assets/*.bin
 
 # Android / Gradle (Phase 3)
 android/.gradle/
