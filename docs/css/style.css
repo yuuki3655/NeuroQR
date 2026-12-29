@@ -496,6 +496,21 @@ input[type="file"] {
   color: var(--muted);
 }
 
+.privacy-note {
+  margin: -6px 0 14px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: rgba(34, 197, 94, 0.08);
+  border: 1px solid rgba(34, 197, 94, 0.28);
+  font-size: 0.82rem;
+  color: #bbf7d0;
+  line-height: 1.45;
+}
+
+.privacy-ja {
+  color: #a7f3d0;
+}
+
 footer {
   margin-top: 28px;
   text-align: center;

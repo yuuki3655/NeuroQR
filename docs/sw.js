@@ -4,7 +4,7 @@
  * - Network-first with offline cache fallback for HTML/CSS/JS so updates apply immediately
  */
 
-const CACHE_NAME = "neuroqr-demo-v10";
+const CACHE_NAME = "neuroqr-demo-v11";
 const PRECACHE = [
   "./",
   "./index.html",
