@@ -84,7 +84,11 @@ def main() -> None:
     bt_records = run_sweep(codec, ref_img, bers, use_bintree=True, seed=42)
     raw_records = run_sweep(codec, ref_img, bers, use_bintree=False, seed=42)
 
-    # 1. Large 2x5 detail grid for VQ-f8 BinTree-PCA (Original + 0% + 3%..10%)
+    start_tag = f"{args.start_pct:g}"
+    end_tag = f"{args.end_pct:g}"
+    step_tag = f"{args.step_pct:g}"
+
+    # 1. Large detail grid for VQ-f8 BinTree-PCA (Original + 0% + sweep)
     tiles: list[tuple[str, Image.Image]] = [("Original\n512×512", ref_img)]
     for target_ber, rec in zip(bers, bt_records, strict=True):
         _, flipped, ter, psnr, ssim, img = rec
@@ -92,7 +96,7 @@ def main() -> None:
             title = f"BER 0% (Clean)\nPSNR {psnr:.1f} / SSIM {ssim:.2f}"
         else:
             title = (
-                f"BER {target_ber * 100:.0f}% ({flipped:,} bits / TER {ter * 100:.0f}%)\n"
+                f"BER {target_ber * 100:g}% ({flipped:,} bits / TER {ter * 100:.0f}%)\n"
                 f"PSNR {psnr:.1f} / SSIM {ssim:.2f}"
             )
         tiles.append((title, img))
@@ -106,36 +110,42 @@ def main() -> None:
     for ax, (title, img) in zip(axes_flat, tiles, strict=False):
         ax.imshow(img)
         ax.set_title(title, fontsize=9)
-    fig.suptitle("VQ-f8 BinTree-PCA (6.0 KB, No ECC) — BER 3% to 10% (1% step)", fontsize=12)
+    fig.suptitle(
+        f"VQ-f8 BinTree-PCA (6.0 KB, No ECC) — BER {start_tag}% to {end_tag}% ({step_tag}% step)",
+        fontsize=12,
+    )
     fig.tight_layout(h_pad=2.0, rect=(0, 0, 1, 0.96))
-    out_bt = args.output_dir / "vq_bintree_3_to_10pct.png"
+    out_bt = args.output_dir / f"vq_bintree_{start_tag}_to_{end_tag}pct.png"
     fig.savefig(out_bt, dpi=150, bbox_inches="tight", pad_inches=0.15)
     plt.close(fig)
 
-    # 2. Side-by-side 2-row comparison: Raw Binary vs BinTree-PCA across 3%..10%
+    # 2. Side-by-side 2-row comparison: Raw Binary vs BinTree-PCA across sweep
     n_cols = len(sweep_pcts)
-    fig2, axes2 = plt.subplots(2, n_cols, figsize=(n_cols * 2.5, 5.8))
+    fig2, axes2 = plt.subplots(2, n_cols, figsize=(n_cols * 2.3, 5.8))
     for c, pct in enumerate(sweep_pcts):
         raw_rec = raw_records[c + 1]
         bt_rec = bt_records[c + 1]
 
         axes2[0, c].imshow(raw_rec[5])
         axes2[0, c].set_title(
-            f"Raw | BER {pct:.0f}%\nPSNR {raw_rec[3]:.1f} / SSIM {raw_rec[4]:.2f}",
+            f"Raw | BER {pct:g}%\nPSNR {raw_rec[3]:.1f} / SSIM {raw_rec[4]:.2f}",
             fontsize=8.5,
         )
         axes2[0, c].axis("off")
 
         axes2[1, c].imshow(bt_rec[5])
         axes2[1, c].set_title(
-            f"BinTree | BER {pct:.0f}%\nPSNR {bt_rec[3]:.1f} / SSIM {bt_rec[4]:.2f}",
+            f"BinTree | BER {pct:g}%\nPSNR {bt_rec[3]:.1f} / SSIM {bt_rec[4]:.2f}",
             fontsize=8.5,
         )
         axes2[1, c].axis("off")
 
-    fig2.suptitle("VQ-f8 Raw Binary (top) vs BinTree-PCA (bottom) — BER 3% to 10%", fontsize=11)
+    fig2.suptitle(
+        f"VQ-f8 Raw Binary (top) vs BinTree-PCA (bottom) — BER {start_tag}% to {end_tag}%",
+        fontsize=11,
+    )
     fig2.tight_layout(h_pad=2.0, rect=(0, 0, 1, 0.94))
-    out_cmp = args.output_dir / "vq_raw_vs_bintree_3_to_10pct.png"
+    out_cmp = args.output_dir / f"vq_raw_vs_bintree_{start_tag}_to_{end_tag}pct.png"
     fig2.savefig(out_cmp, dpi=150, bbox_inches="tight", pad_inches=0.15)
     plt.close(fig2)
 
