@@ -386,6 +386,12 @@ input[type="file"] {
   white-space: nowrap;
 }
 
+.code-spinner-note {
+  font-size: 0.74rem;
+  color: #cbd5e1;
+  text-align: center;
+}
+
 .code-spinner-detail {
   font-size: 0.76rem;
   color: var(--accent);

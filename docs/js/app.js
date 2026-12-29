@@ -23,14 +23,14 @@ const STORAGE_VQ_MS_KEY = "neuroqr_est_vq_ms";
 function getEstimatedVqMs() {
   try {
     const saved = Number(localStorage.getItem(STORAGE_VQ_MS_KEY));
-    if (Number.isFinite(saved) && saved >= 1500 && saved <= 120000) return saved;
+    if (Number.isFinite(saved) && saved >= 1500 && saved <= 240000) return saved;
   } catch {}
-  return isMobileViewport() ? 18000 : 15000;
+  return isMobileViewport() ? 55000 : 18000;
 }
 
 function saveMeasuredVqMs(ms) {
   try {
-    if (Number.isFinite(ms) && ms >= 1000 && ms <= 120000) {
+    if (Number.isFinite(ms) && ms >= 1000 && ms <= 240000) {
       localStorage.setItem(STORAGE_VQ_MS_KEY, String(Math.round(ms)));
     }
   } catch {}
@@ -161,7 +161,7 @@ function stopVqProgressTimer() {
  */
 function setCodeSpinner(
   visible,
-  { label = "復元中...", detail = "", progress = 0, cornersPx = null, frameW = 0, frameH = 0 } = {}
+  { label = "復元中...", note = "", detail = "", progress = 0, cornersPx = null, frameW = 0, frameH = 0 } = {}
 ) {
   const el = $("codeSpinner");
   if (!visible) {
@@ -170,6 +170,13 @@ function setCodeSpinner(
     return;
   }
   $("codeSpinnerLabel").textContent = label;
+  const noteEl = $("codeSpinnerNote");
+  if (note) {
+    noteEl.textContent = note;
+    noteEl.classList.remove("hidden");
+  } else {
+    noteEl.classList.add("hidden");
+  }
   const pct = Math.max(0, Math.min(100, Math.round(progress * 100)));
   $("codeSpinnerDetail").textContent = detail || `${pct}%`;
   $("codeSpinnerBarFill").style.width = `${pct}%`;
@@ -213,6 +220,7 @@ function startVqEstimatedProgress({ label, cornersPx, frameW, frameH }) {
     const pct = Math.round(frac * 100);
     setCodeSpinner(true, {
       label,
+      note: "この処理は1分前後かかります",
       detail: `${pct}% • ${(elapsed / 1000).toFixed(1)}s / 約${(estMs / 1000).toFixed(0)}s`,
       progress: frac,
       cornersPx,
