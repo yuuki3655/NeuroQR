@@ -113,6 +113,8 @@ function setCameraHud(visible, { title = "", detail = "", progress = null, spinn
     hud.classList.add("hidden");
     return;
   }
+  // Never show both centered download HUD and on-code spinner at the same time
+  $("codeSpinner").classList.add("hidden");
   hud.classList.remove("hidden");
   $("cameraHudTitle").textContent = title;
   $("cameraHudDetail").textContent = detail;
@@ -611,6 +613,14 @@ async function decodeCanvasInWorker(capCanvas, { accumulate = true, presetCorner
           if (st.stage === "aligning") {
             setCodeSpinner(true, {
               label: "歪み補正 & ビット読取中...",
+              cornersPx: presetCorners,
+              frameW: w,
+              frameH: h,
+            });
+          } else if (st.stage === "init_decoder") {
+            setCameraHud(false);
+            setCodeSpinner(true, {
+              label: "AIモデルを初期化中...",
               cornersPx: presetCorners,
               frameW: w,
               frameH: h,
