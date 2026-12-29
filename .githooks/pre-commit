@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+if [ -x "$REPO_ROOT/.venv/bin/python" ]; then
+    PYTHON="$REPO_ROOT/.venv/bin/python"
+elif command -v uv >/dev/null 2>&1; then
+    exec uv run python scripts/security_check.py --staged
+else
+    PYTHON="python3"
+fi
+
+exec "$PYTHON" scripts/security_check.py --staged

@@ -37,4 +37,7 @@ uv run python scripts/check_env.py
 
 # テスト実行
 uv run pytest
+
+# セキュリティ pre-commit フックの有効化（機密キー・ローカルパス・画像EXIF/GPSを自動ブロック）
+git config core.hooksPath .githooks
 ```
