@@ -121,9 +121,9 @@
             <input id="scanFileInput" type="file" accept="image/*" />
           </label>
           <button id="btnLoadSampleQr" type="button">Test Sample Mochi NeuroQR</button>
-          <button id="btnStartCam" class="primary" type="button">📷 Start Camera (AR Overlay)</button>
+          <button id="btnStartCam" class="primary" type="button">📷 Start Auto-Scan Camera</button>
           <button id="btnToggleFullscreen" type="button" disabled>Fullscreen</button>
-          <button id="btnCaptureFrame" type="button" disabled>Capture &amp; Fuse Frame</button>
+          <button id="btnCaptureFrame" type="button" disabled>Manual Scan</button>
           <button id="btnResetFusion" type="button" disabled>Reset Frames</button>
           <button id="btnStopCam" type="button" disabled>Stop Camera</button>
         </div>
@@ -146,6 +146,12 @@
                 </div>
               </div>
 
+              <!-- On-code processing spinner positioned right at the center of the detected 2D code -->
+              <div id="codeSpinner" class="code-spinner hidden">
+                <div class="code-spinner-ring"></div>
+                <div id="codeSpinnerLabel" class="code-spinner-label">復元中...</div>
+              </div>
+
               <!-- Floating HUD bars (shown in fullscreen AR mode & active camera) -->
               <div id="arTopBar" class="ar-top-bar hidden">
                 <span id="arStatusPill" class="ar-pill">AR Ready</span>
@@ -154,10 +160,10 @@
 
               <div id="arBottomBar" class="ar-bottom-bar hidden">
                 <button id="btnArToggleOverlay" class="ar-chip-btn hidden" type="button">Overlay: 100%</button>
-                <button id="btnArResumeLive" class="ar-chip-btn hidden" type="button">Live View</button>
-                <button id="btnArShutter" class="ar-shutter-btn" type="button">Scan &amp; Fuse</button>
-                <button id="btnArReset" class="ar-chip-btn" type="button">Reset</button>
-                <button id="btnArSave" class="ar-chip-btn hidden" type="button">Save PNG</button>
+                <button id="btnArRefine" class="ar-shutter-btn hidden" type="button">＋ さらに鮮明化</button>
+                <button id="btnArShutter" class="ar-chip-btn" type="button">手動スキャン</button>
+                <button id="btnArReset" class="ar-chip-btn" type="button">新規スキャン</button>
+                <button id="btnArSave" class="ar-chip-btn hidden" type="button">保存</button>
               </div>
             </div>
           </div>

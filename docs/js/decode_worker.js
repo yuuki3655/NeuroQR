@@ -1,70 +1,284 @@
+/* eslint-disable no-restricted-globals */
 /**
- * OpenCV.js NeuroQR v1 reader:
- *  - Nested contour detection for 4 corner 15x15 finders + TL white-hole orientation
- *  - Global homography warp
- *  - 2-pass 7x7 alignment lattice matching + degree-3 outlier rejection + Thin-Plate Spline remap
- *  - Illumination-invariant soft-bit sampling & multi-frame progressive fusion
+ * Background Web Worker running OpenCV.js + ONNX Runtime Web (WASM).
+ * Keeps the main UI thread 100% responsive (60fps spinner & smooth camera preview).
  */
-
-import {
-  SPEC,
-  getAnchorCoords1D,
-  getCornerCenters,
-  getTemplateAndDataIndices,
-  makeAlignmentPattern,
-  makeFinderPattern,
-} from "./spec_v1.js";
 
 const OPENCV_CDN =
   "https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.10.0-release.1/dist/opencv.js";
+const ORT_VERSION = "1.20.1";
+const ORT_BASE = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ORT_VERSION}/dist/`;
 
-let _cvPromise = null;
+const MODEL_URLS = {
+  encoder: "../models/neuroqr_vq_encoder_int8.onnx",
+  decoder: "../models/neuroqr_vq_decoder_int8.onnx",
+};
 
-export function loadOpenCV() {
-  if (window.cv && typeof window.cv.Mat === "function") {
-    return Promise.resolve({ cv: window.cv });
+const SPEC = {
+  gridSize: 231,
+  meshN: 7,
+  meshStep: 36,
+  finderSize: 15,
+  finderMargin: 2,
+  finderCenterOffset: 7,
+  alignSize: 5,
+  alignMargin: 1,
+  capacityBits: 50000,
+  payloadBits: 49152,
+  bitsPerToken: 12,
+};
+
+let cvInstance = null;
+let cvLoadingPromise = null;
+let ortLoaded = false;
+let encoderSession = null;
+let decoderSession = null;
+let specTables = null;
+let cachedDataIndices = null;
+let accumulatedSoftFrames = [];
+
+// ============================================================
+// SPEC_V1_231 Helpers
+// ============================================================
+function getAnchorCoords1D() {
+  const coords = [];
+  for (let i = 0; i < SPEC.meshN; i++) {
+    coords.push(SPEC.finderCenterOffset + i * SPEC.meshStep);
   }
-  if (_cvPromise) return _cvPromise;
-
-  _cvPromise = new Promise((resolve, reject) => {
-    const finish = (cvInst) => {
-      // Avoid Emscripten thenable infinite-unwrapping bug when resolving a Promise
-      if (cvInst && typeof cvInst.then === "function") {
-        try {
-          delete cvInst.then;
-        } catch {
-          // Wrap in plain object below regardless
-        }
-      }
-      window.cv = cvInst;
-      resolve({ cv: cvInst });
-    };
-
-    const script = document.createElement("script");
-    script.src = OPENCV_CDN;
-    script.async = true;
-    script.onload = () => {
-      if (window.cv && typeof window.cv.Mat === "function") {
-        finish(window.cv);
-      } else if (window.cv && typeof window.cv.then === "function") {
-        window.cv.then((cvInstance) => finish(cvInstance), reject);
-      } else if (window.cv) {
-        window.cv.onRuntimeInitialized = () => finish(window.cv);
-      } else {
-        reject(new Error("OpenCV.js loaded without global cv object"));
-      }
-    };
-    script.onerror = () => reject(new Error("Failed to load OpenCV.js"));
-    document.head.appendChild(script);
-  });
-  return _cvPromise;
+  return coords;
 }
 
-/** Solve Ax = b via Gaussian elimination with partial pivoting (in-place on copies). */
+function getCornerCenters() {
+  const c0 = SPEC.finderCenterOffset;
+  const c1 = SPEC.gridSize - 1 - c0;
+  return [
+    [c0, c0],
+    [c1, c0],
+    [c1, c1],
+    [c0, c1],
+  ];
+}
+
+function makeFinderPattern(whiteCenterHole = false) {
+  const f = SPEC.finderSize;
+  const pat = new Uint8Array(f * f);
+  pat.fill(1);
+  for (let y = 2; y < 13; y++) {
+    for (let x = 2; x < 13; x++) pat[y * f + x] = 0;
+  }
+  for (let y = 4; y < 11; y++) {
+    for (let x = 4; x < 11; x++) pat[y * f + x] = 1;
+  }
+  if (whiteCenterHole) {
+    for (let y = 6; y < 9; y++) {
+      for (let x = 6; x < 9; x++) pat[y * f + x] = 0;
+    }
+  }
+  return pat;
+}
+
+function makeAlignmentPattern() {
+  const a = SPEC.alignSize;
+  const pat = new Uint8Array(a * a);
+  pat.fill(1);
+  for (let y = 1; y < 4; y++) {
+    for (let x = 1; x < 4; x++) pat[y * a + x] = 0;
+  }
+  pat[2 * a + 2] = 1;
+  return pat;
+}
+
+function getDataIndices() {
+  if (cachedDataIndices) return cachedDataIndices;
+  const s = SPEC.gridSize;
+  const dataMask = new Uint8Array(s * s);
+  dataMask.fill(1);
+
+  const box = SPEC.finderSize + SPEC.finderMargin;
+  const boxes = [
+    [0, box, 0, box],
+    [0, box, s - box, s],
+    [s - box, s, s - box, s],
+    [s - box, s, 0, box],
+  ];
+  for (const [y0, y1, x0, x1] of boxes) {
+    for (let y = y0; y < y1; y++) {
+      for (let x = x0; x < x1; x++) dataMask[y * s + x] = 0;
+    }
+  }
+
+  const halfRes = Math.floor(SPEC.alignSize / 2) + SPEC.alignMargin;
+  const coords = getAnchorCoords1D();
+  for (let iy = 0; iy < SPEC.meshN; iy++) {
+    for (let ix = 0; ix < SPEC.meshN; ix++) {
+      if ((iy === 0 || iy === SPEC.meshN - 1) && (ix === 0 || ix === SPEC.meshN - 1)) continue;
+      const cy = coords[iy];
+      const cx = coords[ix];
+      for (let y = cy - halfRes; y <= cy + halfRes; y++) {
+        for (let x = cx - halfRes; x <= cx + halfRes; x++) dataMask[y * s + x] = 0;
+      }
+    }
+  }
+
+  const indices = new Int32Array(SPEC.capacityBits);
+  let k = 0;
+  for (let i = 0; i < s * s; i++) {
+    if (dataMask[i] === 1) indices[k++] = i;
+  }
+  cachedDataIndices = indices;
+  return indices;
+}
+
+function bitsToTokens(bits) {
+  const bpt = SPEC.bitsPerToken;
+  const n = Math.floor(bits.length / bpt);
+  const tokens = new Int32Array(n);
+  for (let i = 0; i < n; i++) {
+    const base = i * bpt;
+    let val = 0;
+    for (let b = 0; b < bpt; b++) val = (val << 1) | (bits[base + b] & 1);
+    tokens[i] = val;
+  }
+  return tokens;
+}
+
+function fuseSoftBits(softFrames) {
+  const n = softFrames[0].length;
+  const fused = new Float32Array(n);
+  for (const frame of softFrames) {
+    for (let i = 0; i < n; i++) fused[i] += frame[i];
+  }
+  const inv = 1 / softFrames.length;
+  const bits = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    fused[i] *= inv;
+    bits[i] = fused[i] > 0 ? 1 : 0;
+  }
+  return bits;
+}
+
+// ============================================================
+// Runtime Loaders (OpenCV.js + ONNX Runtime Web + Spec Tables)
+// ============================================================
+async function ensureSpecTables() {
+  if (specTables) return specTables;
+  const resp = await fetch("../assets/spec_v1_231.bin");
+  if (!resp.ok) throw new Error(`Failed to fetch spec tables: ${resp.status}`);
+  const buf = await resp.arrayBuffer();
+  const cap = SPEC.capacityBits;
+  specTables = {
+    perm: new Uint16Array(buf, 0, cap),
+    whitening: new Uint8Array(buf, cap * 2, cap),
+  };
+  return specTables;
+}
+
+function ensureOpenCV() {
+  if (cvInstance) return Promise.resolve(cvInstance);
+  if (cvLoadingPromise) return cvLoadingPromise;
+
+  cvLoadingPromise = new Promise((resolve, reject) => {
+    try {
+      importScripts(OPENCV_CDN);
+      const finish = (inst) => {
+        if (inst && typeof inst.then === "function") {
+          try {
+            delete inst.then;
+          } catch {}
+        }
+        cvInstance = inst;
+        resolve(inst);
+      };
+      if (self.cv && typeof self.cv.Mat === "function") {
+        finish(self.cv);
+      } else if (self.cv && typeof self.cv.then === "function") {
+        self.cv.then((inst) => finish(inst), reject);
+      } else if (self.cv) {
+        self.cv.onRuntimeInitialized = () => finish(self.cv);
+      } else {
+        reject(new Error("OpenCV.js did not initialize self.cv"));
+      }
+    } catch (err) {
+      reject(err);
+    }
+  });
+  return cvLoadingPromise;
+}
+
+function ensureOrt() {
+  if (ortLoaded) return self.ort;
+  importScripts(`${ORT_BASE}ort.min.js`);
+  self.ort.env.wasm.wasmPaths = ORT_BASE;
+  self.ort.env.wasm.numThreads = 1;
+  self.ort.env.wasm.simd = true;
+  ortLoaded = true;
+  return self.ort;
+}
+
+async function fetchWithProgress(url, reqId, label) {
+  const resp = await fetch(url);
+  if (!resp.ok) throw new Error(`Failed to fetch ${label}: HTTP ${resp.status}`);
+  const total = Number(resp.headers.get("content-length") || 0);
+  if (!resp.body || !total) {
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    self.postMessage({ type: "progress", reqId, label, loaded: buf.byteLength, total: buf.byteLength });
+    return buf;
+  }
+
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let loaded = 0;
+  let lastEmit = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    loaded += value.byteLength;
+    const now = performance.now();
+    if (now - lastEmit > 80 || loaded === total) {
+      lastEmit = now;
+      self.postMessage({ type: "progress", reqId, label, loaded, total });
+    }
+  }
+  const merged = new Uint8Array(loaded);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
+
+async function ensureDecoder(reqId) {
+  if (decoderSession) return decoderSession;
+  const ort = ensureOrt();
+  const bytes = await fetchWithProgress(MODEL_URLS.decoder, reqId, "VQ-f8 Decoder");
+  self.postMessage({ type: "stage", reqId, stage: "init_decoder" });
+  decoderSession = await ort.InferenceSession.create(bytes, {
+    executionProviders: ["wasm"],
+    graphOptimizationLevel: "all",
+  });
+  return decoderSession;
+}
+
+async function ensureEncoder(reqId) {
+  if (encoderSession) return encoderSession;
+  const ort = ensureOrt();
+  const bytes = await fetchWithProgress(MODEL_URLS.encoder, reqId, "VQ-f8 Encoder");
+  self.postMessage({ type: "stage", reqId, stage: "init_encoder" });
+  encoderSession = await ort.InferenceSession.create(bytes, {
+    executionProviders: ["wasm"],
+    graphOptimizationLevel: "all",
+  });
+  return encoderSession;
+}
+
+// ============================================================
+// Linear Algebra / TPS / OpenCV Detection & Rectification
+// ============================================================
 function solveLinearSystem(A, b) {
   const n = b.length;
   const M = A.map((row, i) => [...row, b[i]]);
-
   for (let col = 0; col < n; col++) {
     let pivot = col;
     let maxAbs = Math.abs(M[col][col]);
@@ -82,17 +296,13 @@ function solveLinearSystem(A, b) {
       M[col] = M[pivot];
       M[pivot] = tmp;
     }
-
     const diag = M[col][col];
     for (let r = col + 1; r < n; r++) {
       const f = M[r][col] / diag;
       if (f === 0) continue;
-      for (let c = col; c <= n; c++) {
-        M[r][c] -= f * M[col][c];
-      }
+      for (let c = col; c <= n; c++) M[r][c] -= f * M[col][c];
     }
   }
-
   const x = new Float64Array(n);
   for (let r = n - 1; r >= 0; r--) {
     let s = M[r][n];
@@ -102,13 +312,11 @@ function solveLinearSystem(A, b) {
   return x;
 }
 
-/** Fit Thin-Plate Spline weights (r^2 * log(r) + affine) for 2D scalar field. */
 function fitTpsWeights(pts, vals, smoothing = 0.05) {
   const n = pts.length;
   const dim = n + 3;
   const A = Array.from({ length: dim }, () => new Float64Array(dim));
   const rhs = new Float64Array(dim);
-
   for (let i = 0; i < n; i++) {
     rhs[i] = vals[i];
     A[i][i] = smoothing;
@@ -144,11 +352,9 @@ function evalTps(pts, w, qx, qy) {
   return sum;
 }
 
-/** Reject anchor outliers against a smooth 2D degree-3 polynomial (models radial lens warp). */
 function rejectOutliers(pts, dxy, maxResidPx) {
   const n = pts.length;
   if (n < 12) return new Array(n).fill(true);
-
   let mx = 0;
   let my = 0;
   for (const p of pts) {
@@ -158,26 +364,13 @@ function rejectOutliers(pts, dxy, maxResidPx) {
   mx /= n;
   my /= n;
   let varSum = 0;
-  for (const p of pts) {
-    varSum += (p[0] - mx) ** 2 + (p[1] - my) ** 2;
-  }
+  for (const p of pts) varSum += (p[0] - mx) ** 2 + (p[1] - my) ** 2;
   const scale = Math.max(Math.sqrt(varSum / (2 * n)), 1.0);
 
   const feats = pts.map(([x, y]) => {
     const xn = (x - mx) / scale;
     const yn = (y - my) / scale;
-    return [
-      1,
-      xn,
-      yn,
-      xn * xn,
-      xn * yn,
-      yn * yn,
-      xn * xn * xn,
-      xn * xn * yn,
-      xn * yn * yn,
-      yn * yn * yn,
-    ];
+    return [1, xn, yn, xn * xn, xn * yn, yn * yn, xn ** 3, xn * xn * yn, xn * yn * yn, yn ** 3];
   });
 
   let inliers = new Array(n).fill(true);
@@ -185,7 +378,6 @@ function rejectOutliers(pts, dxy, maxResidPx) {
     const active = [];
     for (let i = 0; i < n; i++) if (inliers[i]) active.push(i);
     if (active.length < 11) break;
-
     const p = 10;
     const ATA = Array.from({ length: p }, () => new Float64Array(p));
     const ATx = new Float64Array(p);
@@ -203,7 +395,6 @@ function rejectOutliers(pts, dxy, maxResidPx) {
     for (let r = 0; r < p; r++) ATA[r][r] += 1e-6;
     const cx = solveLinearSystem(ATA, ATx);
     const cy = solveLinearSystem(ATA, ATy);
-
     inliers = feats.map((f, i) => {
       let px = 0;
       let py = 0;
@@ -223,7 +414,6 @@ function renderIdealTemplateMat(cv, pat, side, cellPx, padWhite = 1) {
   const mat = new cv.Mat(dim, dim, cv.CV_32FC1);
   const data = mat.data32F;
   data.fill(255.0);
-
   for (let y = 0; y < side; y++) {
     for (let x = 0; x < side; x++) {
       if (pat[y * side + x] === 1) {
@@ -231,9 +421,7 @@ function renderIdealTemplateMat(cv, pat, side, cellPx, padWhite = 1) {
         const px0 = (x + padWhite) * cellPx;
         for (let dy = 0; dy < cellPx; dy++) {
           const rowOff = (py0 + dy) * dim + px0;
-          for (let dx = 0; dx < cellPx; dx++) {
-            data[rowOff + dx] = 0.0;
-          }
+          for (let dx = 0; dx < cellPx; dx++) data[rowOff + dx] = 0.0;
         }
       }
     }
@@ -250,7 +438,6 @@ function subpixelPeak(cv, resMat) {
   const w = resMat.cols;
   const h = resMat.rows;
   const d = resMat.data32F;
-
   if (ix > 0 && ix < w - 1) {
     const l = d[iy * w + ix - 1];
     const c = d[iy * w + ix];
@@ -270,18 +457,19 @@ function subpixelPeak(cv, resMat) {
 
 function contourCenterAndArea(cv, cnt) {
   const area = cv.contourArea(cnt);
-  if (area < 16) return null;
+  if (area < 14) return null;
   const m = cv.moments(cnt);
   if (Math.abs(m.m00) < 1e-6) return null;
   return { cx: m.m10 / m.m00, cy: m.m01 / m.m00, area };
 }
 
-function detectFinderCandidates(cv, gray) {
+function detectFinderCandidates(cv, gray, { fast = false } = {}) {
   const h = gray.rows;
   const w = gray.cols;
   const minDim = Math.min(h, w);
-  const blockSizes = [...new Set([0.03, 0.07, 0.14].map((f) => Math.max(15, Math.floor(minDim * f) | 1)))];
-
+  const fracs = fast ? [0.05, 0.11] : [0.03, 0.07, 0.14];
+  const blockSizes = [...new Set(fracs.map((f) => Math.max(15, Math.floor(minDim * f) | 1)))];
+  const minOuterArea = fast ? 36 : 60;
   const rawPts = [];
 
   for (const bsize of blockSizes) {
@@ -305,7 +493,7 @@ function detectFinderCandidates(cv, gray) {
         if (!info0 || rect0.width === 0 || rect0.height === 0) continue;
 
         const aspect = Math.max(rect0.width, rect0.height) / Math.min(rect0.width, rect0.height);
-        if (aspect > 1.7 || info0.area < 60 || info0.area > h * w * 0.08) continue;
+        if (aspect > 1.7 || info0.area < minOuterArea || info0.area > h * w * 0.08) continue;
 
         let c1 = child1;
         while (c1 >= 0) {
@@ -360,7 +548,7 @@ function detectFinderCandidates(cv, gray) {
 
   const clusters = [];
   for (const pt of rawPts) {
-    const rad = Math.max(10, Math.sqrt(pt.area) * 0.45);
+    const rad = Math.max(8, Math.sqrt(pt.area) * 0.45);
     let matched = false;
     for (const cl of clusters) {
       let mx = 0;
@@ -402,12 +590,9 @@ function quadArea(pts) {
 }
 
 function orderAndOrientCorners(gray, candidates) {
-  if (candidates.length < 4) {
-    throw new Error(`Expected 4 corner finders, only detected ${candidates.length}`);
-  }
+  if (candidates.length < 4) return null;
   const pool = candidates.slice(0, Math.min(candidates.length, 8));
   let chosen = pool.slice(0, 4);
-
   if (pool.length > 4) {
     let bestArea = -1;
     for (let a = 0; a < pool.length; a++) {
@@ -435,7 +620,15 @@ function orderAndOrientCorners(gray, candidates) {
   const my = chosen.reduce((acc, p) => acc + p.cy, 0) / 4;
   chosen.sort((p1, p2) => Math.atan2(p1.cy - my, p1.cx - mx) - Math.atan2(p2.cy - my, p2.cx - mx));
 
-  // Identify Top-Left via 3x3 white center hole brightness contrast
+  // Basic geometric sanity check: quad must span a reasonable size
+  const minEdge = Math.min(
+    Math.hypot(chosen[1].cx - chosen[0].cx, chosen[1].cy - chosen[0].cy),
+    Math.hypot(chosen[2].cx - chosen[1].cx, chosen[2].cy - chosen[1].cy),
+    Math.hypot(chosen[3].cx - chosen[2].cx, chosen[3].cy - chosen[2].cy),
+    Math.hypot(chosen[0].cx - chosen[3].cx, chosen[0].cy - chosen[3].cy)
+  );
+  if (minEdge < Math.min(gray.rows, gray.cols) * 0.22) return null;
+
   const h = gray.rows;
   const w = gray.cols;
   const gdata = gray.data;
@@ -484,7 +677,6 @@ function matchMeshAnchors(cv, canvasFloat, { cellPx, padCells, searchCells, minC
   const tmplTL = renderIdealTemplateMat(cv, makeFinderPattern(true), SPEC.finderSize, cellPx, 1);
   const tmplCorner = renderIdealTemplateMat(cv, makeFinderPattern(false), SPEC.finderSize, cellPx, 1);
   const tmplAlign = renderIdealTemplateMat(cv, makeAlignmentPattern(), SPEC.alignSize, cellPx, 1);
-
   const wh = canvasFloat.rows;
   const ww = canvasFloat.cols;
   const srAlign = Math.round(searchCells * cellPx);
@@ -521,10 +713,8 @@ function matchMeshAnchors(cv, canvasFloat, { cellPx, padCells, searchCells, minC
           cv.matchTemplate(roi, tmpl, res, cv.TM_CCOEFF_NORMED);
           const { px, py, corr } = subpixelPeak(cv, res);
           if (corr >= thresh) {
-            const foundX = x0 + px + tw / 2;
-            const foundY = y0 + py + th / 2;
             pts.push([outX, outY]);
-            dxy.push([foundX - expX, foundY - expY]);
+            dxy.push([x0 + px + tw / 2 - expX, y0 + py + th / 2 - expY]);
             corrs.push(corr);
           }
         } finally {
@@ -542,17 +732,8 @@ function matchMeshAnchors(cv, canvasFloat, { cellPx, padCells, searchCells, minC
 }
 
 function buildTpsRemapMats(cv, pts, dxy, outSize, srcPadPx, dstPadPx = 0, gridRes = 65) {
-  const wx = fitTpsWeights(
-    pts,
-    dxy.map((d) => d[0]),
-    0.05
-  );
-  const wy = fitTpsWeights(
-    pts,
-    dxy.map((d) => d[1]),
-    0.05
-  );
-
+  const wx = fitTpsWeights(pts, dxy.map((d) => d[0]), 0.05);
+  const wy = fitTpsWeights(pts, dxy.map((d) => d[1]), 0.05);
   const canvasSize = Math.round(outSize + 2 * dstPadPx);
   const dxCoarse = new cv.Mat(gridRes, gridRes, cv.CV_32FC1);
   const dyCoarse = new cv.Mat(gridRes, gridRes, cv.CV_32FC1);
@@ -633,12 +814,10 @@ function sampleSoftBitsFromRectified(cv, rectifiedGray, cellPx) {
           const rowOff = (py0 + dy) * width + px0;
           for (let dx = 0; dx < coreLen; dx++) {
             const idx = rowOff + dx;
-            const std = Math.sqrt(Math.max(v[idx], 16.0));
-            acc += -d[idx] / std;
+            acc += -d[idx] / Math.sqrt(Math.max(v[idx], 16.0));
           }
         }
-        const val = acc / coreArea;
-        scores[gy * s + gx] = Math.max(-3.0, Math.min(3.0, val));
+        scores[gy * s + gx] = Math.max(-3.0, Math.min(3.0, acc / coreArea));
       }
     }
     return scores;
@@ -651,15 +830,78 @@ function sampleSoftBitsFromRectified(cv, rectifiedGray, cellPx) {
   }
 }
 
-/**
- * Decode a NeuroQR v1 code from an HTMLCanvasElement or HTMLImageElement.
- * Returns `{ bits, softBits, cornersPx, anchorsFound, meanAnchorCorr, elapsedMs }`.
- */
-export async function decodeCanvasToBits(sourceCanvas, tables, { cellPx = 8 } = {}) {
-  const { cv } = await loadOpenCV();
-  const t0 = performance.now();
+function expandFinderCornersToOuterBorder(cornersPx) {
+  const c0 = SPEC.finderCenterOffset;
+  const span = SPEC.gridSize - 1 - 2 * c0;
+  const ratio = (c0 + 0.5) / span;
+  const [tl, tr, br, bl] = cornersPx;
+  const topVec = [tr[0] - tl[0], tr[1] - tl[1]];
+  const botVec = [br[0] - bl[0], br[1] - bl[1]];
+  const leftVec = [bl[0] - tl[0], bl[1] - tl[1]];
+  const rightVec = [br[0] - tr[0], br[1] - tr[1]];
+  return [
+    [tl[0] - topVec[0] * ratio - leftVec[0] * ratio, tl[1] - topVec[1] * ratio - leftVec[1] * ratio],
+    [tr[0] + topVec[0] * ratio - rightVec[0] * ratio, tr[1] + topVec[1] * ratio - rightVec[1] * ratio],
+    [br[0] + botVec[0] * ratio + rightVec[0] * ratio, br[1] + botVec[1] * ratio + rightVec[1] * ratio],
+    [bl[0] - botVec[0] * ratio + leftVec[0] * ratio, bl[1] - botVec[1] * ratio + leftVec[1] * ratio],
+  ];
+}
 
-  const rgba = cv.imread(sourceCanvas);
+function warpReconOntoOverlayRgba(cv, reconRgba512, outW, outH, cornersPx) {
+  const outerQuad = expandFinderCornersToOuterBorder(cornersPx);
+  const src = new cv.Mat(512, 512, cv.CV_8UC4);
+  src.data.set(reconRgba512);
+  const dst = new cv.Mat(outH, outW, cv.CV_8UC4, new cv.Scalar(0, 0, 0, 0));
+  const srcPts = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, 512, 0, 512, 512, 0, 512]);
+  const dstPts = cv.matFromArray(4, 1, cv.CV_32FC2, outerQuad.flat());
+  const H = cv.getPerspectiveTransform(srcPts, dstPts);
+  try {
+    cv.warpPerspective(
+      src,
+      dst,
+      H,
+      new cv.Size(outW, outH),
+      cv.INTER_LINEAR,
+      cv.BORDER_CONSTANT,
+      new cv.Scalar(0, 0, 0, 0)
+    );
+    return { overlayRgba: new Uint8ClampedArray(dst.data), outerQuad };
+  } finally {
+    src.delete();
+    dst.delete();
+    srcPts.delete();
+    dstPts.delete();
+    H.delete();
+  }
+}
+
+async function runVqDecode(tokensInt32, reqId) {
+  const sess = await ensureDecoder(reqId);
+  const ort = ensureOrt();
+  const clamped = new Int32Array(4096);
+  for (let i = 0; i < 4096; i++) clamped[i] = Math.max(0, Math.min(4095, tokensInt32[i]));
+  const inputTensor = new ort.Tensor("int32", clamped, [1, 64, 64]);
+  const t0 = performance.now();
+  const outputs = await sess.run({ tokens: inputTensor });
+  const vqMs = performance.now() - t0;
+
+  const chw = outputs.image.data;
+  const hw = 512 * 512;
+  const rgba = new Uint8ClampedArray(hw * 4);
+  for (let i = 0; i < hw; i++) {
+    const p = i * 4;
+    rgba[p] = Math.max(0, Math.min(255, Math.round(chw[i] * 255)));
+    rgba[p + 1] = Math.max(0, Math.min(255, Math.round(chw[hw + i] * 255)));
+    rgba[p + 2] = Math.max(0, Math.min(255, Math.round(chw[2 * hw + i] * 255)));
+    rgba[p + 3] = 255;
+  }
+  return { rgba, vqMs };
+}
+
+function runOpenCvExtract(cv, rgbaData, width, height, tables, { cellPx = 8, presetCorners = null } = {}) {
+  const t0 = performance.now();
+  const rgba = new cv.Mat(height, width, cv.CV_8UC4);
+  rgba.data.set(rgbaData);
   const gray = new cv.Mat();
   let warped = null;
   let warpedFloat = null;
@@ -667,8 +909,14 @@ export async function decodeCanvasToBits(sourceCanvas, tables, { cellPx = 8 } = 
 
   try {
     cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
-    const candidates = detectFinderCandidates(cv, gray);
-    const cornersPx = orderAndOrientCorners(gray, candidates);
+    let cornersPx = presetCorners;
+    if (!cornersPx) {
+      const candidates = detectFinderCandidates(cv, gray, { fast: false });
+      cornersPx = orderAndOrientCorners(gray, candidates);
+      if (!cornersPx) {
+        throw new Error(`Expected 4 corner finders, detected ${candidates.length}`);
+      }
+    }
 
     const padCells = 18;
     const canvasCells = SPEC.gridSize + 2 * padCells;
@@ -702,17 +950,10 @@ export async function decodeCanvasToBits(sourceCanvas, tables, { cellPx = 8 } = 
 
     warpedFloat = new cv.Mat();
     warped.convertTo(warpedFloat, cv.CV_32FC1);
-
     const outSize = SPEC.gridSize * cellPx;
     const padPx = padCells * cellPx;
 
-    // Pass 1: wide search (±15 cells)
-    let p1 = matchMeshAnchors(cv, warpedFloat, {
-      cellPx,
-      padCells,
-      searchCells: 15.0,
-      minCorr: 0.52,
-    });
+    let p1 = matchMeshAnchors(cv, warpedFloat, { cellPx, padCells, searchCells: 15.0, minCorr: 0.52 });
     if (p1.pts.length >= 12) {
       const keep = rejectOutliers(p1.pts, p1.dxy, 4.0 * cellPx);
       p1 = {
@@ -737,13 +978,7 @@ export async function decodeCanvasToBits(sourceCanvas, tables, { cellPx = 8 } = 
         cv.remap(warped, pass1, mapX1, mapY1, cv.INTER_LINEAR, cv.BORDER_REPLICATE, new cv.Scalar());
         pass1.convertTo(pass1Float, cv.CV_32FC1);
 
-        // Pass 2: tight sub-pixel refinement (±3.0 cells)
-        let p2 = matchMeshAnchors(cv, pass1Float, {
-          cellPx,
-          padCells: pad2Cells,
-          searchCells: 3.0,
-          minCorr: 0.45,
-        });
+        let p2 = matchMeshAnchors(cv, pass1Float, { cellPx, padCells: pad2Cells, searchCells: 3.0, minCorr: 0.45 });
         if (p2.pts.length >= 12) {
           const keep2 = rejectOutliers(p2.pts, p2.dxy, 1.5 * cellPx);
           p2 = {
@@ -752,7 +987,6 @@ export async function decodeCanvasToBits(sourceCanvas, tables, { cellPx = 8 } = 
             corrs: p2.corrs.filter((_, i) => keep2[i]),
           };
         }
-
         if (p2.pts.length < 4) {
           rectified = pass1.roi(new cv.Rect(pad2Px, pad2Px, outSize, outSize)).clone();
         } else {
@@ -782,38 +1016,28 @@ export async function decodeCanvasToBits(sourceCanvas, tables, { cellPx = 8 } = 
     }
 
     const cellScores = sampleSoftBitsFromRectified(cv, rectified, cellPx);
-    const { dataIndices } = getTemplateAndDataIndices();
+    const dataIndices = getDataIndices();
     const cap = SPEC.capacityBits;
-
     const rawSoft = new Float32Array(cap);
     const wMask = tables.whitening;
     for (let i = 0; i < cap; i++) {
-      const sVal = cellScores[dataIndices[i]];
-      rawSoft[i] = wMask[i] === 1 ? -sVal : sVal;
+      const v = cellScores[dataIndices[i]];
+      rawSoft[i] = wMask[i] === 1 ? -v : v;
     }
-
     const unshuffled = new Float32Array(cap);
     const perm = tables.perm;
-    for (let i = 0; i < cap; i++) {
-      unshuffled[perm[i]] = rawSoft[i];
-    }
+    for (let i = 0; i < cap; i++) unshuffled[perm[i]] = rawSoft[i];
 
-    const softBits = unshuffled.subarray(0, SPEC.payloadBits);
-    const bits = new Uint8Array(SPEC.payloadBits);
-    for (let i = 0; i < SPEC.payloadBits; i++) {
-      bits[i] = softBits[i] > 0 ? 1 : 0;
-    }
-
+    const softBits = unshuffled.slice(0, SPEC.payloadBits);
     const meanAnchorCorr =
       corrsFinal.length > 0 ? corrsFinal.reduce((a, b) => a + b, 0) / corrsFinal.length : 0;
 
     return {
-      bits,
       softBits,
       cornersPx,
       anchorsFound,
       meanAnchorCorr,
-      elapsedMs: performance.now() - t0,
+      cvMs: performance.now() - t0,
     };
   } finally {
     rgba.delete();
@@ -824,96 +1048,146 @@ export async function decodeCanvasToBits(sourceCanvas, tables, { cellPx = 8 } = 
   }
 }
 
-/** Combine multiple soft-bit frames into progressively cleaner hard bits. */
-export function fuseSoftBits(softFrames) {
-  const n = softFrames[0].length;
-  const fused = new Float32Array(n);
-  for (const frame of softFrames) {
-    for (let i = 0; i < n; i++) fused[i] += frame[i];
-  }
-  const inv = 1 / softFrames.length;
-  const bits = new Uint8Array(n);
-  for (let i = 0; i < n; i++) {
-    fused[i] *= inv;
-    bits[i] = fused[i] > 0 ? 1 : 0;
-  }
-  return { bits, softBits: fused };
-}
-
-/**
- * Expand detected finder-center corners `[TL, TR, BR, BL]` outward to the outer edge
- * of the 231x231 code grid so an AR overlay covers the full 2D code cleanly.
- */
-function expandFinderCornersToOuterBorder(cornersPx) {
-  const c0 = SPEC.finderCenterOffset; // 7
-  const span = SPEC.gridSize - 1 - 2 * c0; // 216
-  const ratio = (c0 + 0.5) / span; // ~0.0347
-
-  const [tl, tr, br, bl] = cornersPx;
-  const topVec = [tr[0] - tl[0], tr[1] - tl[1]];
-  const botVec = [br[0] - bl[0], br[1] - bl[1]];
-  const leftVec = [bl[0] - tl[0], bl[1] - tl[1]];
-  const rightVec = [br[0] - tr[0], br[1] - tr[1]];
-
-  return [
-    [tl[0] - topVec[0] * ratio - leftVec[0] * ratio, tl[1] - topVec[1] * ratio - leftVec[1] * ratio],
-    [tr[0] + topVec[0] * ratio - rightVec[0] * ratio, tr[1] + topVec[1] * ratio - rightVec[1] * ratio],
-    [br[0] + botVec[0] * ratio + rightVec[0] * ratio, br[1] + botVec[1] * ratio + rightVec[1] * ratio],
-    [bl[0] - botVec[0] * ratio + leftVec[0] * ratio, bl[1] - botVec[1] * ratio + leftVec[1] * ratio],
-  ];
-}
-
-/**
- * Perspective-warp the reconstructed 512x512 photo directly onto the detected 2D code quad
- * on a transparent overlay canvas matching the camera frame dimensions.
- */
-export async function warpImageOntoCodeOverlay(reconCanvas, overlayCanvas, cornersPx) {
-  const { cv } = await loadOpenCV();
-  const outerQuad = expandFinderCornersToOuterBorder(cornersPx);
-
-  const src = cv.imread(reconCanvas);
-  const dst = new cv.Mat(overlayCanvas.height, overlayCanvas.width, cv.CV_8UC4, new cv.Scalar(0, 0, 0, 0));
-  const srcPts = cv.matFromArray(4, 1, cv.CV_32FC2, [
-    0,
-    0,
-    src.cols,
-    0,
-    src.cols,
-    src.rows,
-    0,
-    src.rows,
-  ]);
-  const dstPts = cv.matFromArray(4, 1, cv.CV_32FC2, outerQuad.flat());
-  const H = cv.getPerspectiveTransform(srcPts, dstPts);
+// ============================================================
+// Message Dispatcher
+// ============================================================
+self.onmessage = async (ev) => {
+  const msg = ev.data;
+  const { type, reqId } = msg;
 
   try {
-    cv.warpPerspective(
-      src,
-      dst,
-      H,
-      new cv.Size(overlayCanvas.width, overlayCanvas.height),
-      cv.INTER_LINEAR,
-      cv.BORDER_CONSTANT,
-      new cv.Scalar(0, 0, 0, 0)
-    );
-    cv.imshow(overlayCanvas, dst);
+    if (type === "prepare_scanner") {
+      self.postMessage({ type: "stage", reqId, stage: "loading_opencv" });
+      await Promise.all([ensureSpecTables(), ensureOpenCV()]);
+      await ensureDecoder(reqId);
+      self.postMessage({ type: "result", reqId, ok: true });
+      return;
+    }
 
-    // Draw a subtle glowing frame around the overlaid reconstructed image
-    const ctx = overlayCanvas.getContext("2d");
-    ctx.save();
-    ctx.strokeStyle = "rgba(56, 189, 248, 0.9)";
-    ctx.lineWidth = Math.max(3, overlayCanvas.width / 240);
-    ctx.beginPath();
-    ctx.moveTo(outerQuad[0][0], outerQuad[0][1]);
-    for (let i = 1; i < 4; i++) ctx.lineTo(outerQuad[i][0], outerQuad[i][1]);
-    ctx.closePath();
-    ctx.stroke();
-    ctx.restore();
-  } finally {
-    src.delete();
-    dst.delete();
-    srcPts.delete();
-    dstPts.delete();
-    H.delete();
+    if (type === "reset_fusion") {
+      accumulatedSoftFrames = [];
+      self.postMessage({ type: "result", reqId, ok: true });
+      return;
+    }
+
+    if (type === "detect_fast") {
+      const cv = await ensureOpenCV();
+      const { rgbaBuffer, width, height } = msg;
+      const rgba = new cv.Mat(height, width, cv.CV_8UC4);
+      rgba.data.set(new Uint8ClampedArray(rgbaBuffer));
+      const gray = new cv.Mat();
+      try {
+        cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
+        const candidates = detectFinderCandidates(cv, gray, { fast: true });
+        const corners = orderAndOrientCorners(gray, candidates);
+        if (corners) {
+          const cornersNorm = corners.map(([x, y]) => [x / width, y / height]);
+          self.postMessage({ type: "result", reqId, found: true, cornersNorm });
+        } else {
+          self.postMessage({ type: "result", reqId, found: false });
+        }
+      } finally {
+        rgba.delete();
+        gray.delete();
+      }
+      return;
+    }
+
+    if (type === "decode_frame") {
+      const { rgbaBuffer, width, height, accumulate = true, presetCorners = null } = msg;
+      const tables = await ensureSpecTables();
+      const cv = await ensureOpenCV();
+
+      self.postMessage({ type: "stage", reqId, stage: "aligning" });
+      const extracted = runOpenCvExtract(cv, new Uint8ClampedArray(rgbaBuffer), width, height, tables, {
+        cellPx: 8,
+        presetCorners,
+      });
+
+      if (accumulate) {
+        accumulatedSoftFrames.push(extracted.softBits);
+      } else {
+        accumulatedSoftFrames = [extracted.softBits];
+      }
+      const bits = fuseSoftBits(accumulatedSoftFrames);
+      const tokens = bitsToTokens(bits);
+
+      self.postMessage({
+        type: "stage",
+        reqId,
+        stage: "decoding",
+        anchorsFound: extracted.anchorsFound,
+        fusedCount: accumulatedSoftFrames.length,
+        cornersPx: extracted.cornersPx,
+      });
+
+      const { rgba: reconRgba, vqMs } = await runVqDecode(tokens, reqId);
+      const { overlayRgba, outerQuad } = warpReconOntoOverlayRgba(
+        cv,
+        reconRgba,
+        width,
+        height,
+        extracted.cornersPx
+      );
+
+      self.postMessage(
+        {
+          type: "result",
+          reqId,
+          reconBuffer: reconRgba.buffer,
+          overlayBuffer: overlayRgba.buffer,
+          width,
+          height,
+          cornersPx: extracted.cornersPx,
+          outerQuad,
+          anchorsFound: extracted.anchorsFound,
+          meanAnchorCorr: extracted.meanAnchorCorr,
+          fusedCount: accumulatedSoftFrames.length,
+          cvMs: extracted.cvMs,
+          vqMs,
+        },
+        [reconRgba.buffer, overlayRgba.buffer]
+      );
+      return;
+    }
+
+    if (type === "decode_tokens") {
+      const tokens = new Int32Array(msg.tokensBuffer);
+      const { rgba, vqMs } = await runVqDecode(tokens, reqId);
+      self.postMessage(
+        { type: "result", reqId, reconBuffer: rgba.buffer, vqMs },
+        [rgba.buffer]
+      );
+      return;
+    }
+
+    if (type === "encode_image") {
+      const sess = await ensureEncoder(reqId);
+      const ort = ensureOrt();
+      const rgba = new Uint8ClampedArray(msg.rgbaBuffer);
+      const hw = 512 * 512;
+      const chw = new Float32Array(3 * hw);
+      for (let i = 0; i < hw; i++) {
+        const p = i * 4;
+        chw[i] = rgba[p] / 255.0;
+        chw[hw + i] = rgba[p + 1] / 255.0;
+        chw[2 * hw + i] = rgba[p + 2] / 255.0;
+      }
+      self.postMessage({ type: "stage", reqId, stage: "encoding" });
+      const inputTensor = new ort.Tensor("float32", chw, [1, 3, 512, 512]);
+      const t0 = performance.now();
+      const outputs = await sess.run({ image: inputTensor });
+      const encMs = performance.now() - t0;
+      const tokens = new Int32Array(outputs.tokens.data);
+      self.postMessage(
+        { type: "result", reqId, tokensBuffer: tokens.buffer, encMs },
+        [tokens.buffer]
+      );
+      return;
+    }
+
+    throw new Error(`Unknown worker message type: ${type}`);
+  } catch (err) {
+    self.postMessage({ type: "error", reqId, message: err?.message || String(err) });
   }
-}
+};

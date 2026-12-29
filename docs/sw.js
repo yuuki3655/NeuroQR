@@ -4,15 +4,14 @@
  * - Network-first with offline cache fallback for HTML/CSS/JS so updates apply immediately
  */
 
-const CACHE_NAME = "neuroqr-demo-v3";
+const CACHE_NAME = "neuroqr-demo-v4";
 const PRECACHE = [
   "./",
   "./index.html",
   "./css/style.css",
   "./js/app.js",
+  "./js/decode_worker.js",
   "./js/spec_v1.js",
-  "./js/ort_engine.js",
-  "./js/reader_opencv.js",
   "./assets/spec_v1_231.bin",
   "./assets/mochi_sample.jpg",
   "./assets/mochi_tokens.bin",
