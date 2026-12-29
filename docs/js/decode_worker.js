@@ -9,9 +9,9 @@ const OPENCV_CDN =
 const ORT_VERSION = "1.20.1";
 const ORT_BASE = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ORT_VERSION}/dist/`;
 
-const MODEL_URLS = {
-  encoder: "../models/neuroqr_vq_encoder_int8.onnx",
-  decoder: "../models/neuroqr_vq_decoder_int8.onnx",
+const MODEL_INFO = {
+  encoder: { url: "../models/neuroqr_vq_encoder_int8.onnx", bytes: 26663272 },
+  decoder: { url: "../models/neuroqr_vq_decoder_int8.onnx", bytes: 38655022 },
 };
 
 const SPEC = {
@@ -215,11 +215,17 @@ function ensureOrt() {
   return self.ort;
 }
 
-async function fetchWithProgress(url, reqId, label) {
+async function fetchWithProgress(url, reqId, label, expectedBytes = 0) {
   const resp = await fetch(url);
   if (!resp.ok) throw new Error(`Failed to fetch ${label}: HTTP ${resp.status}`);
-  const total = Number(resp.headers.get("content-length") || 0);
-  if (!resp.body || !total) {
+
+  // GitHub Pages serves .onnx with `content-encoding: gzip` and omits `content-length`,
+  // while `resp.body.getReader()` yields decompressed bytes -> fall back to exact uncompressed size.
+  const hasEncoding = Boolean(resp.headers.get("content-encoding"));
+  const headerLen = hasEncoding ? 0 : Number(resp.headers.get("content-length") || 0);
+  const total = headerLen > 0 ? headerLen : expectedBytes;
+
+  if (!resp.body) {
     const buf = new Uint8Array(await resp.arrayBuffer());
     self.postMessage({ type: "progress", reqId, label, loaded: buf.byteLength, total: buf.byteLength });
     return buf;
@@ -235,9 +241,10 @@ async function fetchWithProgress(url, reqId, label) {
     chunks.push(value);
     loaded += value.byteLength;
     const now = performance.now();
-    if (now - lastEmit > 80 || loaded === total) {
+    const denom = Math.max(total, loaded);
+    if (now - lastEmit > 80 || (total > 0 && loaded >= total)) {
       lastEmit = now;
-      self.postMessage({ type: "progress", reqId, label, loaded, total });
+      self.postMessage({ type: "progress", reqId, label, loaded, total: denom });
     }
   }
   const merged = new Uint8Array(loaded);
@@ -246,13 +253,19 @@ async function fetchWithProgress(url, reqId, label) {
     merged.set(chunk, offset);
     offset += chunk.byteLength;
   }
+  self.postMessage({ type: "progress", reqId, label, loaded, total: loaded });
   return merged;
 }
 
 async function ensureDecoder(reqId) {
   if (decoderSession) return decoderSession;
   const ort = ensureOrt();
-  const bytes = await fetchWithProgress(MODEL_URLS.decoder, reqId, "VQ-f8 Decoder");
+  const bytes = await fetchWithProgress(
+    MODEL_INFO.decoder.url,
+    reqId,
+    "VQ-f8 Decoder",
+    MODEL_INFO.decoder.bytes
+  );
   self.postMessage({ type: "stage", reqId, stage: "init_decoder" });
   decoderSession = await ort.InferenceSession.create(bytes, {
     executionProviders: ["wasm"],
@@ -264,7 +277,12 @@ async function ensureDecoder(reqId) {
 async function ensureEncoder(reqId) {
   if (encoderSession) return encoderSession;
   const ort = ensureOrt();
-  const bytes = await fetchWithProgress(MODEL_URLS.encoder, reqId, "VQ-f8 Encoder");
+  const bytes = await fetchWithProgress(
+    MODEL_INFO.encoder.url,
+    reqId,
+    "VQ-f8 Encoder",
+    MODEL_INFO.encoder.bytes
+  );
   self.postMessage({ type: "stage", reqId, stage: "init_encoder" });
   encoderSession = await ort.InferenceSession.create(bytes, {
     executionProviders: ["wasm"],
