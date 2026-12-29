@@ -1,17 +1,17 @@
 /**
  * Service Worker for offline NeuroQR Web Demo.
  * - Cache-first for immutable large assets (ONNX models, binary spec tables, CDN runtimes)
- * - Network-first with offline cache fallback for HTML/CSS/JS so updates apply immediately
+ * - Network-first (bypassing stale HTTP cache) with offline fallback for HTML/CSS/JS
  */
 
-const CACHE_NAME = "neuroqr-demo-v11";
+const CACHE_NAME = "neuroqr-demo-v12";
 const PRECACHE = [
   "./",
   "./index.html",
-  "./css/style.css",
-  "./js/app.js",
-  "./js/decode_worker.js",
-  "./js/spec_v1.js",
+  "./css/style.css?v=12",
+  "./js/app.js?v=12",
+  "./js/decode_worker.js?v=12",
+  "./js/spec_v1.js?v=12",
   "./assets/spec_v1_231.bin",
   "./assets/mochi_sample.jpg",
   "./assets/mochi_tokens.bin",
@@ -61,9 +61,9 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Network-first for app shell (HTML/CSS/JS), falling back to cache when offline
+  // Network-first (revalidating HTTP cache) for app shell, falling back to SW cache offline
   event.respondWith(
-    fetch(event.request)
+    fetch(event.request, { cache: "no-cache" })
       .then((resp) => {
         if (resp && resp.ok) {
           const clone = resp.clone();

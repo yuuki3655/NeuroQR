@@ -9,7 +9,7 @@ import {
   loadSpecTables,
   renderGridToCanvas,
   tokensToBits,
-} from "./spec_v1.js";
+} from "./spec_v1.js?v=12";
 
 const OVERLAY_OPACITY_STEPS = [1.0, 0.72, 0.0];
 const STORAGE_VQ_MS_KEY = "neuroqr_est_vq_ms";
@@ -52,7 +52,7 @@ function saveMeasuredEncMs(ms) {
 // ============================================================
 class NeuroWorkerClient {
   constructor() {
-    this.worker = new Worker("./js/decode_worker.js");
+    this.worker = new Worker("./js/decode_worker.js?v=12");
     this.nextId = 1;
     this.pending = new Map();
     this.worker.onmessage = (ev) => {
