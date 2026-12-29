@@ -19,6 +19,7 @@ import {
 
 const OVERLAY_OPACITY_STEPS = [1.0, 0.72, 0.0];
 const STORAGE_VQ_MS_KEY = "neuroqr_est_vq_ms";
+const STORAGE_ENC_MS_KEY = "neuroqr_est_enc_ms";
 
 function getEstimatedVqMs() {
   try {
@@ -32,6 +33,22 @@ function saveMeasuredVqMs(ms) {
   try {
     if (Number.isFinite(ms) && ms >= 1000 && ms <= 240000) {
       localStorage.setItem(STORAGE_VQ_MS_KEY, String(Math.round(ms)));
+    }
+  } catch {}
+}
+
+function getEstimatedEncMs() {
+  try {
+    const saved = Number(localStorage.getItem(STORAGE_ENC_MS_KEY));
+    if (Number.isFinite(saved) && saved >= 1000 && saved <= 240000) return saved;
+  } catch {}
+  return isMobileViewport() ? 28000 : 9000;
+}
+
+function saveMeasuredEncMs(ms) {
+  try {
+    if (Number.isFinite(ms) && ms >= 500 && ms <= 240000) {
+      localStorage.setItem(STORAGE_ENC_MS_KEY, String(Math.round(ms)));
     }
   } catch {}
 }
@@ -105,6 +122,9 @@ const state = {
   hasArResult: false,
   detectCanvas: document.createElement("canvas"),
   vqProgressTimer: null,
+  encProgressTimer: null,
+  encodeRunId: 0,
+  encodingActive: false,
 };
 
 state.refCanvas.width = 512;
@@ -318,23 +338,85 @@ function syncReferenceAndLab(tokens) {
   rebuildLabGrid();
 }
 
+function stopEncProgressTimer() {
+  if (state.encProgressTimer) {
+    clearInterval(state.encProgressTimer);
+    state.encProgressTimer = null;
+  }
+}
+
+function setEncodeHud(visible, { title = "", detail = "", progress = 0 } = {}) {
+  const hud = $("encodeHud");
+  if (!visible) {
+    stopEncProgressTimer();
+    hud.classList.add("hidden");
+    return;
+  }
+  hud.classList.remove("hidden");
+  $("encodeHudTitle").textContent = title;
+  const pct = Math.max(0, Math.min(100, Math.round(progress * 100)));
+  $("encodeHudDetail").textContent = detail || `${pct}%`;
+  $("encodeHudBarFill").style.width = `${pct}%`;
+}
+
+function startEncEstimatedProgress() {
+  stopEncProgressTimer();
+  const estMs = getEstimatedEncMs();
+  const t0 = performance.now();
+  const tick = () => {
+    const elapsed = performance.now() - t0;
+    const ratio = elapsed / estMs;
+    const curved = ratio <= 0.85 ? ratio : 0.85 + 0.15 * (1 - Math.exp(-(ratio - 0.85) * 2.5));
+    const frac = 0.08 + 0.87 * Math.min(1, curved);
+    const pct = Math.round(frac * 100);
+    setEncodeHud(true, {
+      title: "NeuroQR を生成中...",
+      detail: `${pct}% • ${(elapsed / 1000).toFixed(1)}s / 約${(estMs / 1000).toFixed(0)}s`,
+      progress: frac,
+    });
+  };
+  tick();
+  state.encProgressTimer = setInterval(tick, 120);
+}
+
+function clearEncodeQrCanvas() {
+  const canvas = $("encodeQrCanvas");
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#070b14";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+}
+
 async function handleEncodeFile(file) {
   const url = URL.createObjectURL(file);
   try {
     const img = await loadImageElement(url);
     drawCenterCrop512(img, state.refCanvas);
     drawCenterCrop512(img, $("encodeInputCanvas"));
-    $("encodeMeta").textContent = `Loaded ${file.name} -> center-cropped 512×512. Click "Encode to NeuroQR".`;
+    // Immediately clear stale QR code & disable download button until new encode completes
+    clearEncodeQrCanvas();
+    $("btnDownloadQr").disabled = true;
+    $("encodeMeta").textContent = `Loaded ${file.name} -> encoding automatically...`;
   } finally {
     URL.revokeObjectURL(url);
   }
+  await runEncode();
 }
 
 async function runEncode() {
-  const btn = $("btnEncode");
-  btn.disabled = true;
+  const runId = ++state.encodeRunId;
+  state.encodingActive = true;
+  $("btnEncode").disabled = true;
+  $("btnDownloadQr").disabled = true;
+  clearEncodeQrCanvas();
+
   try {
     setStatus("Loading VQ-f8 INT8 Encoder (25.4 MB, runs in background worker)...", 0);
+    setEncodeHud(true, {
+      title: "オフラインAIモデルを準備中...",
+      detail: "VQ-f8 Encoder (25.4 MB)",
+      progress: 0,
+    });
+
     const imgData = state.refCanvas.getContext("2d").getImageData(0, 0, 512, 512);
     const copyBuf = new Uint8ClampedArray(imgData.data).buffer;
     const res = await workerClient.call(
@@ -342,13 +424,40 @@ async function runEncode() {
       { rgbaBuffer: copyBuf },
       {
         transfer: [copyBuf],
-        onProgress: modelProgressCb("VQ-f8 Encoder"),
+        onProgress: (loaded, total) => {
+          if (runId !== state.encodeRunId) return;
+          const mb = (loaded / (1024 * 1024)).toFixed(1);
+          const tot = (total / (1024 * 1024)).toFixed(1);
+          const frac = total > 0 ? loaded / total : 0;
+          const pct = Math.round(frac * 100);
+          setStatus(`Downloading VQ-f8 Encoder (${mb} / ${tot} MB, ${pct}%)...`, frac);
+          setEncodeHud(true, {
+            title: "オフラインAIモデルをダウンロード中...",
+            detail: `${mb} / ${tot} MB (${pct}%)`,
+            progress: frac,
+          });
+        },
         onStage: (s) => {
-          if (s.stage === "init_encoder") setStatus("Initializing VQ-f8 Encoder...", 1);
-          if (s.stage === "encoding") setStatus("Encoding photo in background Web Worker...");
+          if (runId !== state.encodeRunId) return;
+          if (s.stage === "init_encoder") {
+            setStatus("Initializing VQ-f8 Encoder...", 1);
+            setEncodeHud(true, {
+              title: "AIモデルを初期化中...",
+              detail: "セッション準備中...",
+              progress: 0.05,
+            });
+          } else if (s.stage === "encoding") {
+            setStatus("Encoding photo in background Web Worker...");
+            startEncEstimatedProgress();
+          }
         },
       }
     );
+
+    if (runId !== state.encodeRunId) return;
+    saveMeasuredEncMs(res.encMs);
+    setEncodeHud(false);
+
     const tokens = new Int32Array(res.tokensBuffer);
     syncReferenceAndLab(tokens);
     $("encodeMeta").textContent =
@@ -356,10 +465,15 @@ async function runEncode() {
     $("btnDownloadQr").disabled = false;
     setStatus(`Encode complete (${(res.encMs / 1000).toFixed(2)}s, 100% in-browser).`);
   } catch (err) {
+    if (runId !== state.encodeRunId) return;
     console.error(err);
+    setEncodeHud(false);
     setStatus(`Error: ${err.message}`);
   } finally {
-    btn.disabled = false;
+    if (runId === state.encodeRunId) {
+      state.encodingActive = false;
+      $("btnEncode").disabled = false;
+    }
   }
 }
 
@@ -965,12 +1079,20 @@ async function init() {
 
   // Tab 1: Encode
   $("encodeFileInput").addEventListener("change", (e) => {
-    if (e.target.files?.[0]) handleEncodeFile(e.target.files[0]);
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (file) handleEncodeFile(file);
   });
   $("btnLoadSample").addEventListener("click", () => {
+    state.encodeRunId++;
+    state.encodingActive = false;
+    setEncodeHud(false);
+    $("btnEncode").disabled = false;
     drawCenterCrop512(mochiImg, state.refCanvas);
     drawCenterCrop512(mochiImg, $("encodeInputCanvas"));
     syncReferenceAndLab(sampleTokens);
+    $("btnDownloadQr").disabled = false;
+    $("encodeMeta").textContent = "Loaded pre-encoded sample photo (Mochi • 6.00 KB).";
     setStatus("Loaded sample photo (Mochi).");
   });
   $("btnEncode").addEventListener("click", runEncode);

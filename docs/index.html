@@ -44,13 +44,13 @@
       <!-- TAB 1: ENCODE -->
       <section id="tab-encode" class="tab-panel active">
         <div class="controls">
-          <label class="file-label">
-            Upload Photo
+          <label class="file-label primary-label">
+            Upload Photo (Auto-Encode)
             <input id="encodeFileInput" type="file" accept="image/*" />
           </label>
           <button id="btnLoadSample" type="button">Load Sample (Mochi)</button>
-          <button id="btnEncode" class="primary" type="button">Encode to NeuroQR (6.0 KB)</button>
-          <button id="btnDownloadQr" type="button" disabled>Download Printable PNG</button>
+          <button id="btnEncode" type="button">Re-encode</button>
+          <button id="btnDownloadQr" class="primary" type="button" disabled>Download Printable PNG</button>
         </div>
 
         <div class="grid-2">
@@ -60,11 +60,21 @@
           </div>
           <div class="card">
             <h3>NeuroQR v1 Code (231×231 Cells • 7×7 Alignment Mesh)</h3>
-            <canvas id="encodeQrCanvas" width="988" height="988"></canvas>
+            <div class="encode-stage">
+              <canvas id="encodeQrCanvas" class="stage-layer" width="988" height="988"></canvas>
+              <div id="encodeHud" class="camera-hud hidden">
+                <div class="hud-spinner"></div>
+                <div id="encodeHudTitle" class="hud-title">NeuroQR を生成中...</div>
+                <div id="encodeHudDetail" class="hud-detail">0%</div>
+                <div id="encodeHudBarWrap" class="hud-progress-wrap">
+                  <div id="encodeHudBarFill" class="hud-progress-fill"></div>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
         <p id="encodeMeta" class="meta">
-          Sample photo (Mochi) is pre-encoded. Upload your own photo and click "Encode to NeuroQR" to run VQ-f8 INT8 locally.
+          Sample photo (Mochi) is pre-encoded. Upload any photo to automatically generate a printable 6.0 KB NeuroQR code in your browser.
         </p>
       </section>
 

@@ -180,7 +180,8 @@ button,
   gap: 6px;
 }
 
-button.primary {
+button.primary,
+.file-label.primary-label {
   background: var(--accent);
   color: #06101f;
   border-color: var(--accent);
@@ -240,8 +241,9 @@ input[type="file"] {
   border: 1px solid var(--border);
 }
 
-/* Camera & AR Overlay Stage */
-.camera-stage {
+/* Camera & AR Overlay Stage / Encode Output Stage */
+.camera-stage,
+.encode-stage {
   position: relative;
   width: 100%;
   max-width: 440px;
